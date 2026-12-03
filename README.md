@@ -23,6 +23,21 @@ python3 hash_checker.py --algo md5 file.zip
 python3 hash_checker.py --algo sha1 a.txt b.txt c.txt
 ```
 
+Hash a whole directory tree, recursively — one line per file, sorted by
+path (directories passed as symlinks are followed, like symlinked files):
+
+```bash
+python3 hash_checker.py photos/
+python3 hash_checker.py --algo md5 src/ docs/
+```
+
+Files and directories can be mixed; all output lines are sorted by path,
+so repeated runs are identical:
+
+```bash
+python3 hash_checker.py README.md src/
+```
+
 Verify a file against a published hash. Exit code `0` on match,
 `1` on mismatch — the words `MATCH` / `MISMATCH` are printed either way:
 
@@ -51,7 +66,7 @@ Exit codes:
 | ---- | ------- |
 | `0`  | success, or hash **MATCH** in `--verify` mode |
 | `1`  | hash **MISMATCH** in `--verify` mode |
-| `2`  | usage error, missing/unreadable file, or invalid `--verify` value |
+| `2`  | usage error, missing/unreadable file, invalid `--verify` value, or a skipped entry while walking a directory |
 
 ## Honest limits
 
@@ -69,8 +84,16 @@ Exit codes:
   download anything.
 - **Filename handling.** Output follows the `sha256sum` plain format, which
   does not escape filenames containing backslashes or newlines.
-- **No recursion / no checksum files.** It hashes the files you name; it
-  does not walk directories and does not read `.sha256` checksum files.
+- **Directories are walked recursively.** A directory argument hashes
+  every regular file under it, sorted by path. Symlinked directories
+  *inside* the tree are not followed (to avoid loops), and non-regular
+  files (FIFOs, sockets, device nodes) and broken symlinks are skipped —
+  each skipped entry is reported on stderr and makes the exit code `2`,
+  so nothing is ever skipped silently. Only regular files are hashed at
+  all: passing a FIFO, socket, or device node directly (e.g. `/dev/zero`)
+  is refused with "Not a regular file" instead of hanging forever.
+  `--verify` accepts a single file only, never a directory.
+- **No checksum files.** It does not read `.sha256` checksum files.
 
 ## License
 
