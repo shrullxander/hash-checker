@@ -1,7 +1,8 @@
 # hash-checker
 
 A tiny, dependency-free CLI to compute and verify file checksums
-(`sha256`, `md5`, `sha1`). Python 3.10+, standard library only, works offline.
+(`sha256`, `md5`, `sha1`) — and, with `--hmac`, keyed HMAC digests using
+the same algorithms. Python 3.10+, standard library only, works offline.
 
 ## Install
 
@@ -60,6 +61,55 @@ Output format for plain hashing is `sha256sum`-compatible
 python3 hash_checker.py file.iso | sha256sum --check -
 ```
 
+Filenames containing a backslash or a newline are escaped the way GNU
+`sha256sum` does it (backslash becomes `\\`, newline becomes `\n`, and
+the line is prefixed with `\`), so the output stays one line per file
+and `--check` keeps working for those names too.
+
+## HMAC mode
+
+With `--hmac` the tool computes a keyed HMAC instead of a plain hash,
+using `--algo` (default `sha256`; `md5` and `sha1` also work). The key
+comes from exactly one source:
+
+```bash
+python3 hash_checker.py --hmac --key mysecret file.iso
+python3 hash_checker.py --hmac --key-file key.bin file.iso
+python3 hash_checker.py --hmac --key-env MY_HMAC_KEY file.iso
+```
+
+Giving any `--key`, `--key-file`, or `--key-env` already enables HMAC
+mode; `--hmac` just states the intent explicitly, and `--hmac` on its
+own (without a key source) is an error. `--verify` works the same way
+in HMAC mode — the expected value is the HMAC hex digest, and the
+`MATCH` line reports `(hmac-sha256)` instead of `(sha256)`:
+
+```bash
+python3 hash_checker.py --hmac --key mysecret \
+  --verify 4f7c9a... file.iso
+# MATCH: file.iso (hmac-sha256)
+```
+
+Key handling rules:
+
+- **The key is never printed, logged, or written to any file.** Error
+  messages name only the key *source* (e.g. the environment variable
+  name or the key-file path), never the key itself.
+- **Prefer `--key-file` or `--key-env` over `--key`.** A `--key` value
+  shows up in shell history and process lists; the other two do not.
+- `--key-file` is read as raw bytes from a regular file, byte-for-byte
+  (no trailing-newline stripping) — create it with
+  `printf 'secret' > key.bin`, not `echo`. A FIFO, socket, or device
+  node is refused as a key file, same as for hashed files.
+- `--key-env` reads the named environment variable (UTF-8). An unset
+  or empty variable is an error.
+- An empty key is rejected, and giving more than one key source is an
+  error.
+- HMAC proves a file was produced by someone holding the key — but
+  only while the key stays secret. If the key leaks, anyone can forge
+  a matching HMAC. An HMAC is not a public-key signature: it cannot
+  prove *who* signed, only that the signer held the shared key.
+
 Exit codes:
 
 | Code | Meaning |
@@ -82,8 +132,11 @@ Exit codes:
   tampered with, `--verify` will happily report MATCH for a tampered file.
   This tool does not do signatures (GPG, Sigstore, etc.) and does not
   download anything.
-- **Filename handling.** Output follows the `sha256sum` plain format, which
-  does not escape filenames containing backslashes or newlines.
+- **Filename handling.** Output follows the `sha256sum` plain format,
+  including its escaping: a filename containing a backslash or a
+  newline is escaped (`\` becomes `\\`, newline becomes `\n`) and the
+  line is prefixed with `\`, so `sha256sum --check` accepts the output
+  for those names too.
 - **Directories are walked recursively.** A directory argument hashes
   every regular file under it, sorted by path. Symlinked directories
   *inside* the tree are not followed (to avoid loops), and non-regular

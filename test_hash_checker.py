@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Tests for hash_checker.py. Stdlib only (unittest).
+
+Run:  python3 -m unittest test_hash_checker -v
+
+Covers the plain-hash behaviour, the HMAC mode (checked against the
+published RFC 4231 / RFC 2202 test vectors, not against this tool's own
+output), the GNU-style filename escaping, and the non-regular-file
+refusals. The HMAC key must never appear in stdout or stderr.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import hash_checker
+
+# RFC 4231 test case 1: key = 0x0b * 20, data = "Hi There".
+RFC4231_TC1_KEY = b"\x0b" * 20
+RFC4231_TC1_DATA = b"Hi There"
+RFC4231_TC1_SHA256 = (
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+)
+RFC4231_TC1_SHA1 = "b617318655057264e28bc0b6fb378c8ef146be00"
+
+# RFC 4231 test case 2: key = "Jefe", data = "what do ya want for nothing?"
+RFC4231_TC2_KEY = b"Jefe"
+RFC4231_TC2_DATA = b"what do ya want for nothing?"
+RFC4231_TC2_SHA256 = (
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+)
+
+# RFC 2202 test case 1: key = 0x0b * 16, data = "Hi There".
+RFC2202_TC1_KEY = b"\x0b" * 16
+RFC2202_TC1_MD5 = "9294727a3638bb1c13f48ef8158bfc9d"
+
+
+class RunResult:
+    """Captured stdout/stderr plus the exit code from main()."""
+
+    def __init__(self, code: int, out: str, err: str):
+        self.code = code
+        self.out = out
+        self.err = err
+
+
+def run_cli(argv: list[str], env: dict | None = None) -> RunResult:
+    """Run hash_checker.main(argv) with captured output."""
+    old_env = dict(os.environ)
+    if env is not None:
+        os.environ.update(env)
+    try:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = hash_checker.main(argv)
+        return RunResult(code, out.getvalue(), err.getvalue())
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+
+
+class HashCheckerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    # -- plain hashes -------------------------------------------------
+
+    def test_plain_sha256_matches_hashlib(self):
+        path = self.write("a.txt", b"abc")
+        res = run_cli([path])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(
+            res.out, hashlib.sha256(b"abc").hexdigest() + "  " + path + "\n"
+        )
+
+    def test_plain_md5_and_sha1(self):
+        path = self.write("empty.bin", b"")
+        self.assertEqual(
+            run_cli(["--algo", "md5", path]).out.split()[0],
+            hashlib.md5(b"").hexdigest(),
+        )
+        self.assertEqual(
+            run_cli(["--algo", "sha1", path]).out.split()[0],
+            hashlib.sha1(b"").hexdigest(),
+        )
+
+    def test_verify_match_and_mismatch(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(run_cli(["--verify", digest, path]).code, 0)
+        self.assertEqual(run_cli(["--verify", "0" * 64, path]).code, 1)
+        self.assertIn("MISMATCH", run_cli(["--verify", "0" * 64, path]).out)
+
+    # -- HMAC: RFC test vectors ---------------------------------------
+
+    def test_hmac_sha256_rfc4231_tc1_key_file(self):
+        data = self.write("data.bin", RFC4231_TC1_DATA)
+        keyfile = self.write("key.bin", RFC4231_TC1_KEY)
+        res = run_cli(["--hmac", "--key-file", keyfile, data])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.split()[0], RFC4231_TC1_SHA256)
+        # Cross-check against the stdlib, not just the published vector.
+        self.assertEqual(
+            res.out.split()[0],
+            hmac.new(RFC4231_TC1_KEY, RFC4231_TC1_DATA, "sha256").hexdigest(),
+        )
+
+    def test_hmac_sha256_rfc4231_tc2_key_arg(self):
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        res = run_cli(["--hmac", "--key", "Jefe", data])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.split()[0], RFC4231_TC2_SHA256)
+
+    def test_hmac_sha1_rfc4231_tc1(self):
+        data = self.write("data.bin", RFC4231_TC1_DATA)
+        keyfile = self.write("key.bin", RFC4231_TC1_KEY)
+        res = run_cli(["--hmac", "--algo", "sha1", "--key-file", keyfile, data])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.split()[0], RFC4231_TC1_SHA1)
+
+    def test_hmac_md5_rfc2202_tc1(self):
+        data = self.write("data.bin", RFC4231_TC1_DATA)
+        keyfile = self.write("key.bin", RFC2202_TC1_KEY)
+        res = run_cli(["--hmac", "--algo", "md5", "--key-file", keyfile, data])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.split()[0], RFC2202_TC1_MD5)
+
+    def test_key_arg_implies_hmac_mode(self):
+        # --key alone (no --hmac flag) still computes an HMAC.
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        res = run_cli(["--key", "Jefe", data])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.split()[0], RFC4231_TC2_SHA256)
+
+    def test_hmac_key_env(self):
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        res = run_cli(
+            ["--hmac", "--key-env", "HC_TEST_KEY", data],
+            env={"HC_TEST_KEY": "Jefe"},
+        )
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.split()[0], RFC4231_TC2_SHA256)
+
+    def test_hmac_verify_match_and_mismatch(self):
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        ok = run_cli(["--hmac", "--key", "Jefe", "--verify",
+                      RFC4231_TC2_SHA256, data])
+        self.assertEqual(ok.code, 0)
+        self.assertIn("MATCH", ok.out)
+        self.assertIn("hmac-sha256", ok.out)
+        bad = run_cli(["--hmac", "--key", "Jefe", "--verify",
+                       "0" * 64, data])
+        self.assertEqual(bad.code, 1)
+        self.assertIn("MISMATCH", bad.out)
+
+    # -- HMAC key handling: errors, and the key must never leak -------
+
+    def test_hmac_without_key_is_usage_error(self):
+        data = self.write("data.bin", b"x")
+        res = run_cli(["--hmac", data])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--hmac requires a key", res.err)
+
+    def test_two_key_sources_is_usage_error(self):
+        data = self.write("data.bin", b"x")
+        keyfile = self.write("key.bin", b"secret")
+        res = run_cli(["--hmac", "--key", "secret",
+                       "--key-file", keyfile, data])
+        self.assertEqual(res.code, 2)
+        self.assertIn("exactly one key source", res.err)
+
+    def test_empty_key_is_usage_error(self):
+        data = self.write("data.bin", b"x")
+        res = run_cli(["--hmac", "--key", "", data])
+        self.assertEqual(res.code, 2)
+
+    def test_unset_env_key_is_usage_error(self):
+        data = self.write("data.bin", b"x")
+        res = run_cli(["--hmac", "--key-env", "HC_DEFINITELY_UNSET_VAR", data])
+        self.assertEqual(res.code, 2)
+        self.assertIn("HC_DEFINITELY_UNSET_VAR", res.err)
+
+    def test_missing_key_file_is_usage_error(self):
+        data = self.write("data.bin", b"x")
+        res = run_cli(["--hmac", "--key-file",
+                       os.path.join(self.dir, "nope.bin"), data])
+        self.assertEqual(res.code, 2)
+
+    def test_key_never_appears_in_output(self):
+        secret = "s3cr3t-UNIQUE-KEY-9f27"
+        data = self.write("data.bin", b"payload")
+        keyfile = self.write("key.bin", secret.encode())
+        for argv in (
+            ["--hmac", "--key", secret, data],
+            ["--hmac", "--key-file", keyfile, data],
+            ["--hmac", "--key-env", "HC_TEST_KEY", data],
+        ):
+            res = run_cli(argv, env={"HC_TEST_KEY": secret})
+            self.assertEqual(res.code, 0)
+            self.assertNotIn(secret, res.out)
+            self.assertNotIn(secret, res.err)
+        # And not in an error message either (two key sources).
+        res = run_cli(["--hmac", "--key", secret,
+                       "--key-file", keyfile, data])
+        self.assertEqual(res.code, 2)
+        self.assertNotIn(secret, res.out)
+        self.assertNotIn(secret, res.err)
+
+    # -- filename escaping (GNU sha256sum style) -----------------------
+
+    def test_newline_in_filename_escapes_and_roundtrips(self):
+        name = "weird\nname.txt"
+        path = self.write(name, b"x")
+        res = run_cli([path])
+        self.assertEqual(res.code, 0)
+        # One line only, GNU-style: leading backslash, \n escaped.
+        lines = res.out.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("\\"))
+        self.assertIn("weird\\nname.txt", lines[0])
+        # Round-trips through the real sha256sum --check.
+        if shutil.which("sha256sum"):
+            check = subprocess.run(
+                ["sha256sum", "--check", "-"],
+                input=res.out.encode(), capture_output=True, cwd=self.dir,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr.decode())
+
+    def test_backslash_in_filename_escapes(self):
+        path = self.write("back\\slash.txt", b"y")
+        res = run_cli([path])
+        self.assertEqual(res.code, 0)
+        self.assertTrue(res.out.startswith("\\"))
+        self.assertIn("back\\\\slash.txt", res.out)
+        if shutil.which("sha256sum"):
+            check = subprocess.run(
+                ["sha256sum", "--check", "-"],
+                input=res.out.encode(), capture_output=True, cwd=self.dir,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr.decode())
+
+    def test_plain_filename_not_escaped(self):
+        path = self.write("normal.txt", b"z")
+        res = run_cli([path])
+        self.assertEqual(res.code, 0)
+        self.assertFalse(res.out.startswith("\\"))
+        self.assertEqual(res.out.count("\n"), 1)
+
+    # -- non-regular files and directory walking ----------------------
+
+    def test_fifo_direct_is_refused(self):
+        fifo = os.path.join(self.dir, "pipe")
+        os.mkfifo(fifo)
+        res = run_cli([fifo])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Not a regular file", res.err)
+
+    def test_dev_zero_is_refused(self):
+        res = run_cli(["/dev/zero"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Not a regular file", res.err)
+
+    def test_directory_walk_skips_symlinked_dir(self):
+        real = self.write("real/f.txt", b"r")
+        target = os.path.join(self.dir, "target")
+        os.makedirs(target)
+        self.write("target/g.txt", b"g")
+        os.symlink(target, os.path.join(self.dir, "linkdir"))
+        os.symlink("/nonexistent", os.path.join(self.dir, "broken.txt"))
+        res = run_cli([self.dir])
+        self.assertEqual(res.code, 2)  # skipped entries reported
+        self.assertIn("Symlinked directory (not followed)", res.err)
+        self.assertIn("Broken symlink", res.err)
+        hashed = [line.split()[-1] for line in res.out.splitlines()]
+        self.assertIn(real, hashed)
+        self.assertIn(os.path.join(target, "g.txt"), hashed)
+
+    def test_missing_file_is_error(self):
+        res = run_cli([os.path.join(self.dir, "nope.txt")])
+        self.assertEqual(res.code, 2)
+        self.assertIn("No such file", res.err)
+
+
+if __name__ == "__main__":
+    unittest.main()

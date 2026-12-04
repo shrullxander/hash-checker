@@ -10,6 +10,9 @@ Usage:
     python hash_checker.py --algo sha1 FILE
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
+    python hash_checker.py --hmac --key SECRET FILE
+    python hash_checker.py --hmac --key-file key.txt --algo sha256 FILE
+    python hash_checker.py --hmac --key-env MY_KEY FILE
 
 Directories given on the command line are walked recursively and every
 regular file under them is hashed, one "<hash>  <path>" line per file,
@@ -18,6 +21,17 @@ a walked tree are not followed, and non-regular files (FIFOs, sockets,
 device nodes) and broken symlinks are skipped; each skipped entry is
 reported on stderr and makes the exit code 2, so nothing is ever
 skipped silently.
+
+HMAC mode (--hmac, or any --key / --key-file / --key-env option) computes
+a keyed HMAC instead of a plain hash, using the same algorithm (default
+sha256). The key is never printed, logged, or written to any file: it
+only lives in memory while hashing. Prefer --key-file or --key-env over
+--key, because a --key value shows up in shell history and process lists.
+
+Filenames containing a backslash or a newline are escaped the way GNU
+sha256sum does it (backslash -> "\\\\", newline -> "\\n", and the whole
+line is prefixed with "\\"), so the output stays one line per file and
+"sha256sum --check" keeps working.
 
 Exit codes:
     0  success / hash MATCH (verify mode)
@@ -29,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import os
 import stat
 import sys
@@ -47,7 +62,7 @@ class NotARegularFileError(OSError):
     """
 
 
-def compute_hash(path: str, algo: str) -> str:
+def compute_hash(path: str, algo: str, key: bytes | None = None) -> str:
     """Return the hex digest of *path* using *algo*.
 
     Reads the file in chunks so arbitrarily large files work.
@@ -56,11 +71,18 @@ def compute_hash(path: str, algo: str) -> str:
     forever on open/read. Raises FileNotFoundError / IsADirectoryError /
     PermissionError / OSError on filesystem problems; the caller turns
     those into a clean message.
+
+    When *key* is given, an HMAC is computed instead of a plain hash
+    (same algorithm, same digest length). The key is only used in
+    memory and never written anywhere by this function.
     """
     mode = os.stat(path).st_mode  # follows symlinks
     if not stat.S_ISREG(mode):
         raise NotARegularFileError(f"Not a regular file: {path}")
-    digest = hashlib.new(algo)
+    if key is None:
+        digest = hashlib.new(algo)
+    else:
+        digest = hmac.new(key, digestmod=algo)
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(CHUNK_SIZE)
@@ -68,6 +90,92 @@ def compute_hash(path: str, algo: str) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+class KeySourceError(ValueError):
+    """Raised when the HMAC key cannot be obtained from its source.
+
+    The message never contains the key itself, only which source
+    failed and why, so keys can never leak through an error message.
+    """
+
+
+def load_key(args: argparse.Namespace) -> bytes | None:
+    """Return the HMAC key for this run, or None for plain-hash mode.
+
+    Exactly one key source may be given: --key (literal text), --key-file
+    (raw bytes from a regular file), or --key-env (name of an environment
+    variable). Giving any of them enables HMAC mode, as does --hmac.
+    --hmac on its own still needs exactly one key source.
+
+    Raises KeySourceError on a missing, empty, or ambiguous key source.
+    """
+    sources = [
+        name
+        for name in ("key", "key_file", "key_env")
+        if getattr(args, name) is not None
+    ]
+    if args.hmac and not sources:
+        raise KeySourceError(
+            "--hmac requires a key: give exactly one of --key, "
+            "--key-file, or --key-env"
+        )
+    if not sources:
+        return None
+    if len(sources) > 1:
+        given = ", ".join("--" + s.replace("_", "-") for s in sources)
+        raise KeySourceError(
+            f"give exactly one key source, not several: {given}"
+        )
+
+    if args.key is not None:
+        if not args.key:
+            raise KeySourceError("--key must not be empty")
+        return args.key.encode("utf-8")
+
+    if args.key_file is not None:
+        path = args.key_file
+        mode = os.stat(path).st_mode  # follows symlinks; raises OSError
+        if not stat.S_ISREG(mode):
+            raise KeySourceError(
+                f"--key-file {path!r} is not a regular file"
+            )
+        with open(path, "rb") as fh:
+            key = fh.read()
+        if not key:
+            raise KeySourceError(f"--key-file {path!r} is empty")
+        return key
+
+    # --key-env: only the variable *name* is ever reported, never its value.
+    name = args.key_env
+    if not name:
+        raise KeySourceError("--key-env must name an environment variable")
+    value = os.environ.get(name)
+    if value is None:
+        raise KeySourceError(
+            f"environment variable {name!r} is not set"
+        )
+    if not value:
+        raise KeySourceError(
+            f"environment variable {name!r} is empty"
+        )
+    return value.encode("utf-8")
+
+
+def format_checksum_line(digest: str, path: str) -> str:
+    """Format one "<digest>  <path>" output line, GNU sha256sum style.
+
+    Filenames containing a backslash or a newline are escaped
+    (backslash -> "\\\\", newline -> "\\n") and the whole line is
+    prefixed with "\\", exactly like GNU coreutils does. Without that,
+    a newline in a filename splits the output into two lines and
+    "sha256sum --check" rejects the result as improperly formatted.
+    Plain filenames are emitted unchanged.
+    """
+    if "\\" in path or "\n" in path:
+        escaped = path.replace("\\", "\\\\").replace("\n", "\\n")
+        return f"\\{digest}  {escaped}"
+    return f"{digest}  {path}"
 
 
 def describe_error(path: str, exc: OSError) -> str:
@@ -170,13 +278,61 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="expected hash (hex); verify the file against it instead of "
         "just printing the digest. Prints MATCH or MISMATCH and exits 0/1. "
-        "Only valid with exactly one FILE (not a directory).",
+        "Only valid with exactly one FILE (not a directory). In HMAC mode "
+        "the expected value is the HMAC hex digest.",
+    )
+    parser.add_argument(
+        "--hmac",
+        action="store_true",
+        help="compute a keyed HMAC instead of a plain hash, using --algo "
+        "(default: sha256). Requires exactly one key source: --key, "
+        "--key-file, or --key-env. Giving a key source already enables "
+        "HMAC mode; --hmac just states the intent explicitly.",
+    )
+    parser.add_argument(
+        "--key",
+        metavar="KEY",
+        default=None,
+        help="HMAC key as literal text (UTF-8). Enables HMAC mode. The "
+        "key is never printed or logged, but it does appear in shell "
+        "history and process lists — prefer --key-file or --key-env.",
+    )
+    parser.add_argument(
+        "--key-file",
+        metavar="PATH",
+        default=None,
+        help="read the HMAC key as raw bytes from a regular file (used "
+        "byte-for-byte, no trailing-newline stripping). Enables HMAC "
+        "mode. The key is never printed or logged.",
+    )
+    parser.add_argument(
+        "--key-env",
+        metavar="NAME",
+        default=None,
+        help="read the HMAC key from the environment variable NAME "
+        "(UTF-8). Enables HMAC mode. The key is never printed or "
+        "logged, only the variable name appears in error messages.",
     )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    try:
+        key = load_key(args)
+    except KeySourceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        # --key-file that does not exist / is unreadable: the path is
+        # safe to print (it is not the key), the key itself never is.
+        print(
+            f"error: --key-file: {describe_error(args.key_file, exc)}",
+            file=sys.stderr,
+        )
+        return 2
+    label = f"hmac-{args.algo}" if key is not None else args.algo
 
     if args.verify is not None:
         if len(args.files) != 1:
@@ -221,18 +377,21 @@ def main(argv: list[str] | None = None) -> int:
         # Verify mode hashes one file directly and never walks.
         path = args.files[0]
         try:
-            digest = compute_hash(path, args.algo)
+            digest = compute_hash(path, args.algo, key)
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",
                 file=sys.stderr,
             )
             return 2
-        if digest == expected:
-            print(f"MATCH: {path} ({args.algo})")
+        # Constant-time comparison: the digest is not a secret here,
+        # but compare_digest costs nothing and is the right habit for
+        # an HMAC verification path.
+        if hmac.compare_digest(digest, expected):
+            print(f"MATCH: {path} ({label})")
             print(f"  {digest}")
             return 0
-        print(f"MISMATCH: {path} ({args.algo})")
+        print(f"MISMATCH: {path} ({label})")
         print(f"  expected: {expected}")
         print(f"  actual:   {digest}")
         return 1
@@ -246,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for path in files:
         try:
-            digest = compute_hash(path, args.algo)
+            digest = compute_hash(path, args.algo, key)
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",
@@ -255,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
             had_error = True
             continue
 
-        print(f"{digest}  {path}")
+        print(format_checksum_line(digest, path))
 
     return 2 if had_error else 0
 

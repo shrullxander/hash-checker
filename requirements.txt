@@ -1,3 +1,3 @@
 # hash-checker has no third-party dependencies.
-# Python 3.10+ standard library only (argparse, hashlib, os, sys).
+# Python 3.10+ standard library only (argparse, hashlib, hmac, os, sys).
 # This file is intentionally empty.
