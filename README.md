@@ -1,7 +1,7 @@
 # hash-checker
 
 A tiny, dependency-free CLI to compute and verify file checksums
-(`sha256`, `md5`, `sha1`) — and, with `--hmac`, keyed HMAC digests using
+(`sha256`, `sha512`, `blake2b`, `md5`, `sha1`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
 
 ## Install
@@ -22,7 +22,14 @@ Hash one or more files (default algorithm is `sha256`):
 python3 hash_checker.py file.iso
 python3 hash_checker.py --algo md5 file.zip
 python3 hash_checker.py --algo sha1 a.txt b.txt c.txt
+python3 hash_checker.py --algo sha512 file.iso
+python3 hash_checker.py --algo blake2b file.iso
 ```
+
+`sha512` and `blake2b` produce 128-hex-character digests (64-byte
+digests); `--verify` checks the length and rejects a hash of the wrong
+size, so passing a sha256 hash with `--algo sha512` fails loudly
+instead of reporting a mismatch.
 
 Hash a whole directory tree, recursively — one line per file, sorted by
 path (directories passed as symlinks are followed, like symlinked files):
@@ -33,7 +40,9 @@ python3 hash_checker.py --algo md5 src/ docs/
 ```
 
 Files and directories can be mixed; all output lines are sorted by path,
-so repeated runs are identical:
+so repeated runs are identical. A file given twice — directly and inside
+a walked directory, or twice on the command line — is hashed once, not
+twice:
 
 ```bash
 python3 hash_checker.py README.md src/
@@ -69,7 +78,7 @@ and `--check` keeps working for those names too.
 ## HMAC mode
 
 With `--hmac` the tool computes a keyed HMAC instead of a plain hash,
-using `--algo` (default `sha256`; `md5` and `sha1` also work). The key
+using `--algo` (default `sha256`; `sha512`, `blake2b`, `md5` and `sha1` also work). The key
 comes from exactly one source:
 
 ```bash
@@ -126,8 +135,8 @@ Exit codes:
   from a source you trust, fetched over a channel you trust.
 - **md5 and sha1 are broken for collision resistance.** They are offered
   only because publishers still ship md5/sha1 checksums. For any security
-  purpose, use `sha256` (the default). md5/sha1 can still catch accidental
-  corruption (truncated downloads, bit rot), but not a deliberate forgery.
+  purpose, use `sha256`, `sha512`, or `blake2b` (the default is sha256).
+  md5/sha1 can still catch accidental corruption (truncated downloads, bit rot), but not a deliberate forgery.
 - **No integrity of the hash itself.** If the hash you verify against was
   tampered with, `--verify` will happily report MATCH for a tampered file.
   This tool does not do signatures (GPG, Sigstore, etc.) and does not

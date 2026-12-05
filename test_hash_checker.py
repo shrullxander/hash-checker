@@ -3,10 +3,11 @@
 
 Run:  python3 -m unittest test_hash_checker -v
 
-Covers the plain-hash behaviour, the HMAC mode (checked against the
-published RFC 4231 / RFC 2202 test vectors, not against this tool's own
-output), the GNU-style filename escaping, and the non-regular-file
-refusals. The HMAC key must never appear in stdout or stderr.
+Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1),
+the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
+vectors, not against this tool's own output), the GNU-style filename
+escaping, the duplicate-path dedupe, and the non-regular-file refusals.
+The HMAC key must never appear in stdout or stderr.
 """
 
 from __future__ import annotations
@@ -106,6 +107,35 @@ class HashCheckerTest(unittest.TestCase):
             hashlib.sha1(b"").hexdigest(),
         )
 
+    def test_plain_sha512_and_blake2b_match_hashlib(self):
+        path = self.write("a.txt", b"abc")
+        for algo in ("sha512", "blake2b"):
+            res = run_cli(["--algo", algo, path])
+            self.assertEqual(res.code, 0, algo)
+            digest = hashlib.new(algo, b"abc").hexdigest()
+            self.assertEqual(len(digest), 128, algo)  # 64-byte digests
+            self.assertEqual(res.out.split()[0], digest, algo)
+
+    def test_verify_sha512_and_blake2b(self):
+        path = self.write("a.txt", b"abc")
+        for algo in ("sha512", "blake2b"):
+            digest = hashlib.new(algo, b"abc").hexdigest()
+            self.assertEqual(
+                run_cli(["--verify", digest, "--algo", algo, path]).code, 0, algo
+            )
+            self.assertEqual(
+                run_cli(["--verify", "0" * 128, "--algo", algo, path]).code, 1, algo
+            )
+            # A sha256-length hash is the wrong length for these algorithms.
+            res = run_cli(["--verify", "0" * 64, "--algo", algo, path])
+            self.assertEqual(res.code, 2, algo)
+            self.assertIn("wrong length", res.err, algo)
+
+    def test_unknown_algo_is_usage_error(self):
+        path = self.write("a.txt", b"abc")
+        with self.assertRaises(SystemExit):
+            run_cli(["--algo", "sha999", path])
+
     def test_verify_match_and_mismatch(self):
         path = self.write("a.txt", b"abc")
         digest = hashlib.sha256(b"abc").hexdigest()
@@ -146,6 +176,25 @@ class HashCheckerTest(unittest.TestCase):
         res = run_cli(["--hmac", "--algo", "md5", "--key-file", keyfile, data])
         self.assertEqual(res.code, 0)
         self.assertEqual(res.out.split()[0], RFC2202_TC1_MD5)
+
+    def test_hmac_sha512_and_blake2b_match_stdlib(self):
+        # No RFC vector is quoted here from memory; cross-check against
+        # the stdlib hmac module instead (same pattern as the RFC tests
+        # above, which also cross-check).
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        for algo in ("sha512", "blake2b"):
+            res = run_cli(["--hmac", "--algo", algo, "--key", "Jefe", data])
+            self.assertEqual(res.code, 0, algo)
+            self.assertEqual(
+                res.out.split()[0],
+                hmac.new(b"Jefe", RFC4231_TC2_DATA, algo).hexdigest(),
+                algo,
+            )
+            # And --verify accepts the same digest back.
+            ok = run_cli(["--hmac", "--algo", algo, "--key", "Jefe",
+                          "--verify", res.out.split()[0], data])
+            self.assertEqual(ok.code, 0, algo)
+            self.assertIn(f"hmac-{algo}", ok.out, algo)
 
     def test_key_arg_implies_hmac_mode(self):
         # --key alone (no --hmac flag) still computes an HMAC.
@@ -301,6 +350,22 @@ class HashCheckerTest(unittest.TestCase):
         res = run_cli([os.path.join(self.dir, "nope.txt")])
         self.assertEqual(res.code, 2)
         self.assertIn("No such file", res.err)
+
+    def test_duplicate_paths_hashed_once(self):
+        # The same file given twice used to print two identical lines.
+        path = self.write("a.txt", b"abc")
+        res = run_cli([path, path])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.count("\n"), 1)
+        self.assertEqual(
+            res.out, hashlib.sha256(b"abc").hexdigest() + "  " + path + "\n"
+        )
+        # Same file once directly and once inside a walked directory.
+        sub = self.write("sub/b.txt", b"def")
+        res = run_cli([sub, os.path.join(self.dir, "sub")])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(res.out.count("\n"), 1)
+        self.assertIn(sub, res.out)
 
 
 if __name__ == "__main__":

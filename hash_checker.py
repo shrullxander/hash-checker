@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hash-checker: compute and verify file checksums (sha256 / md5 / sha1).
+"""hash-checker: compute and verify file checksums (sha256 / sha512 / blake2b / md5 / sha1).
 
 Stdlib only. Python 3.10+.
 
@@ -8,6 +8,8 @@ Usage:
     python hash_checker.py DIR [DIR ...]        # hash every file under DIR, recursively
     python hash_checker.py --algo md5 FILE
     python hash_checker.py --algo sha1 FILE
+    python hash_checker.py --algo sha512 FILE
+    python hash_checker.py --algo blake2b FILE
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --hmac --key SECRET FILE
@@ -48,7 +50,7 @@ import os
 import stat
 import sys
 
-SUPPORTED_ALGOS = ("sha256", "md5", "sha1")
+SUPPORTED_ALGOS = ("sha256", "sha512", "blake2b", "md5", "sha1")
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
 
@@ -202,7 +204,9 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     target).
 
     Returns (files, problems): *files* is sorted by path string so
-    output is deterministic; *problems* lists (path, reason) for
+    output is deterministic, with duplicates removed — the same file
+    given twice, or once directly and once inside a walked directory,
+    is hashed once, not twice; *problems* lists (path, reason) for
     entries that were skipped — symlinked directories inside a walked
     tree (not followed, to avoid loops), non-regular files, broken
     symlinks, and directories that could not be listed. The caller
@@ -249,13 +253,19 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
             files.append(path)
 
     files.sort()
+    # The same path can reach the list twice: given explicitly twice,
+    # or once directly and once inside a walked directory. Hashing it
+    # twice prints a duplicate line and doubles the work, so dedupe
+    # (dict preserves the sorted order).
+    files = list(dict.fromkeys(files))
     return files, problems
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hash_checker",
-        description="Compute and verify file checksums (sha256 / md5 / sha1). "
+        description="Compute and verify file checksums "
+        "(sha256 / sha512 / blake2b / md5 / sha1). "
         "Directories are hashed recursively.",
     )
     parser.add_argument(
@@ -270,7 +280,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--algo",
         choices=SUPPORTED_ALGOS,
         default="sha256",
-        help="hash algorithm (default: sha256)",
+        help="hash algorithm (default: sha256). sha512 and blake2b "
+        "produce 128-hex-char digests; md5/sha1 are offered only "
+        "because publishers still ship those checksums.",
     )
     parser.add_argument(
         "--verify",
