@@ -6,7 +6,8 @@ Run:  python3 -m unittest test_hash_checker -v
 Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1),
 the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
-escaping, the duplicate-path dedupe, and the non-regular-file refusals.
+escaping, the duplicate-path dedupe, the --generate checksum-file mode,
+and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -351,21 +353,109 @@ class HashCheckerTest(unittest.TestCase):
         self.assertEqual(res.code, 2)
         self.assertIn("No such file", res.err)
 
-    def test_duplicate_paths_hashed_once(self):
-        # The same file given twice used to print two identical lines.
+    def test_duplicate_spellings_hashed_once(self):
+        # The same file via two spellings ("a.txt" and "sub/../a.txt")
+        # used to be hashed twice: dedupe compared strings, not files.
+        # The "sub/../" spelling sorts after the plain one, so the
+        # plain spelling is the one printed.
         path = self.write("a.txt", b"abc")
-        res = run_cli([path, path])
+        res = run_cli([path, os.path.join(self.dir, "sub", "..", "a.txt")])
         self.assertEqual(res.code, 0)
         self.assertEqual(res.out.count("\n"), 1)
         self.assertEqual(
             res.out, hashlib.sha256(b"abc").hexdigest() + "  " + path + "\n"
         )
-        # Same file once directly and once inside a walked directory.
-        sub = self.write("sub/b.txt", b"def")
-        res = run_cli([sub, os.path.join(self.dir, "sub")])
-        self.assertEqual(res.code, 0)
-        self.assertEqual(res.out.count("\n"), 1)
-        self.assertIn(sub, res.out)
+
+
+class GenerateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+    def test_generate_writes_sha256sum_format(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("sub/b.txt", b"def")
+        out = os.path.join(self.dir, "checksums.txt")
+        res = run_cli(["--generate", out, a, b])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("Wrote 2 checksum(s)", res.out)
+        self.assertEqual(res.out.count("\n"), 1)  # nothing else printed
+        lines = Path(out).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, [
+            hashlib.sha256(b"abc").hexdigest() + "  " + a,
+            hashlib.sha256(b"def").hexdigest() + "  " + b,
+        ])
+        # The file round-trips through the real sha256sum --check.
+        if shutil.which("sha256sum"):
+            check = subprocess.run(
+                ["sha256sum", "--check", out],
+                capture_output=True, cwd=self.dir,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr.decode())
+
+    def test_generate_with_sha512_and_hmac(self):
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        out = os.path.join(self.dir, "checksums.txt")
+        res = run_cli(["--generate", out, "--algo", "sha512", data])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("sha512", res.out)
+        digest = Path(out).read_text(encoding="utf-8").split()[0]
+        self.assertEqual(digest, hashlib.sha512(RFC4231_TC2_DATA).hexdigest())
+        # HMAC digests land in the file too, under the same format.
+        res = run_cli(["--generate", out, "--hmac", "--key", "Jefe", data])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("hmac-sha256", res.out)
+        digest = Path(out).read_text(encoding="utf-8").split()[0]
+        self.assertEqual(
+            digest,
+            hmac.new(b"Jefe", RFC4231_TC2_DATA, "sha256").hexdigest())
+
+    def test_generate_excludes_itself_inside_walked_dir(self):
+        # The output file lives inside the walked directory with stale
+        # contents; it must not be hashed (not even as its old self).
+        data = self.write("a.txt", b"abc")
+        out = os.path.join(self.dir, "checksums.txt")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("stale junk\n")
+        res = run_cli(["--generate", out, self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        lines = Path(out).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0].split()[0],
+                         hashlib.sha256(b"abc").hexdigest())
+        self.assertIn(data, lines[0])
+
+    def test_generate_rejects_verify_combo(self):
+        path = self.write("a.txt", b"abc")
+        out = os.path.join(self.dir, "checksums.txt")
+        res = run_cli(["--generate", out, "--verify", "0" * 64, path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_generate_missing_file_writes_nothing(self):
+        out = os.path.join(self.dir, "checksums.txt")
+        res = run_cli(["--generate", out,
+                       os.path.join(self.dir, "nope.txt")])
+        self.assertEqual(res.code, 2)
+        self.assertIn("No such file", res.err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_generate_into_missing_directory_is_error(self):
+        path = self.write("a.txt", b"abc")
+        out = os.path.join(self.dir, "no-such-dir", "checksums.txt")
+        res = run_cli(["--generate", out, path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot write", res.err)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,19 @@ Output format for plain hashing is `sha256sum`-compatible
 python3 hash_checker.py file.iso | sha256sum --check -
 ```
 
+Write the same lines to a checksum file instead of printing them with
+`--generate` (same format, same escaping; works with `--algo` and
+`--hmac` too). The output file itself is never hashed, even when it
+sits inside a walked directory, and on any hashing error nothing is
+written — a partial checksum file would look complete to whoever
+checks against it:
+
+```bash
+python3 hash_checker.py --generate checksums.txt photos/
+python3 hash_checker.py --generate checksums.txt --algo sha512 src/
+sha256sum --check checksums.txt
+```
+
 Filenames containing a backslash or a newline are escaped the way GNU
 `sha256sum` does it (backslash becomes `\\`, newline becomes `\n`, and
 the line is prefixed with `\`), so the output stays one line per file
@@ -155,7 +168,9 @@ Exit codes:
   all: passing a FIFO, socket, or device node directly (e.g. `/dev/zero`)
   is refused with "Not a regular file" instead of hanging forever.
   `--verify` accepts a single file only, never a directory.
-- **No checksum files.** It does not read `.sha256` checksum files.
+- **No reading of checksum files.** `--generate` writes `.sha256`-style
+  checksum files, but the tool does not read them back (use
+  `sha256sum --check` for that, or `--verify` for a single file).
 
 ## License
 

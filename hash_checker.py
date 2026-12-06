@@ -12,6 +12,8 @@ Usage:
     python hash_checker.py --algo blake2b FILE
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
+    python hash_checker.py --generate checksums.txt FILE [FILE ...]
+    python hash_checker.py --generate checksums.txt --algo sha512 DIR
     python hash_checker.py --hmac --key SECRET FILE
     python hash_checker.py --hmac --key-file key.txt --algo sha256 FILE
     python hash_checker.py --hmac --key-env MY_KEY FILE
@@ -33,7 +35,9 @@ only lives in memory while hashing. Prefer --key-file or --key-env over
 Filenames containing a backslash or a newline are escaped the way GNU
 sha256sum does it (backslash -> "\\\\", newline -> "\\n", and the whole
 line is prefixed with "\\"), so the output stays one line per file and
-"sha256sum --check" keeps working.
+"sha256sum --check" keeps working. --generate writes those same lines
+to a checksum file instead of printing them; the output file itself is
+never hashed, even when it sits inside a walked directory.
 
 Exit codes:
     0  success / hash MATCH (verify mode)
@@ -49,6 +53,7 @@ import hmac
 import os
 import stat
 import sys
+import tempfile
 
 SUPPORTED_ALGOS = ("sha256", "sha512", "blake2b", "md5", "sha1")
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
@@ -255,10 +260,41 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     files.sort()
     # The same path can reach the list twice: given explicitly twice,
     # or once directly and once inside a walked directory. Hashing it
-    # twice prints a duplicate line and doubles the work, so dedupe
-    # (dict preserves the sorted order).
-    files = list(dict.fromkeys(files))
-    return files, problems
+    # twice prints a duplicate line and doubles the work, so dedupe.
+    # Dedupe by real path, not by spelling: "a.txt" and "./a.txt" are
+    # the same file and used to be hashed twice. The first (sorted)
+    # spelling is the one printed.
+    seen: set[str] = set()
+    unique: list[str] = []
+    for path in files:
+        key = os.path.realpath(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(path)
+    return unique, problems
+
+
+def write_checksum_file(path: str, lines: list[str]) -> None:
+    """Write checksum lines to *path*, atomically (temp file + os.replace).
+
+    Raises OSError on failure; a failed write never leaves a partial
+    checksum file behind, so a stale or half-written file can never be
+    mistaken for a complete one.
+    """
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    fd, tmp_name = tempfile.mkstemp(prefix=".hash-checker-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -292,6 +328,16 @@ def build_parser() -> argparse.ArgumentParser:
         "just printing the digest. Prints MATCH or MISMATCH and exits 0/1. "
         "Only valid with exactly one FILE (not a directory). In HMAC mode "
         "the expected value is the HMAC hex digest.",
+    )
+    parser.add_argument(
+        "--generate",
+        metavar="PATH",
+        default=None,
+        help="write the checksums to PATH in sha256sum format instead of "
+        "printing them (one '<digest>  <path>' line per file, same "
+        "escaping as stdout). The output file itself is never hashed, "
+        "even when it sits inside a walked directory. Cannot be combined "
+        "with --verify; on any hashing error nothing is written.",
     )
     parser.add_argument(
         "--hmac",
@@ -345,6 +391,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     label = f"hmac-{args.algo}" if key is not None else args.algo
+
+    if args.verify is not None and args.generate is not None:
+        print(
+            "error: --verify and --generate cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.verify is not None:
         if len(args.files) != 1:
@@ -410,11 +463,18 @@ def main(argv: list[str] | None = None) -> int:
 
     files, problems = collect_files(args.files)
 
+    if args.generate is not None:
+        # Never hash the output file itself: it would be a stale hash
+        # of the previous contents, or of a half-written file.
+        out_abs = os.path.realpath(args.generate)
+        files = [p for p in files if os.path.realpath(p) != out_abs]
+
     had_error = False
     for path, reason in problems:
         print(f"hash_checker: {path}: {reason} (skipped)", file=sys.stderr)
         had_error = True
 
+    lines: list[str] = []
     for path in files:
         try:
             digest = compute_hash(path, args.algo, key)
@@ -426,7 +486,26 @@ def main(argv: list[str] | None = None) -> int:
             had_error = True
             continue
 
-        print(format_checksum_line(digest, path))
+        lines.append(format_checksum_line(digest, path))
+
+    if args.generate is not None:
+        # On any hashing error nothing is written: a partial checksum
+        # file would look complete to whoever checks against it.
+        if had_error:
+            return 2
+        try:
+            write_checksum_file(args.generate, lines)
+        except OSError as exc:
+            print(
+                f"error: --generate: cannot write {args.generate}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"Wrote {len(lines)} checksum(s) to {args.generate} ({label})")
+        return 0
+
+    for line in lines:
+        print(line)
 
     return 2 if had_error else 0
 
