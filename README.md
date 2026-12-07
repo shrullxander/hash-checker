@@ -88,6 +88,29 @@ Filenames containing a backslash or a newline are escaped the way GNU
 the line is prefixed with `\`), so the output stays one line per file
 and `--check` keeps working for those names too.
 
+## Checking a checksum file
+
+`--check` reads a checksum file back — one `--generate` wrote, or any
+`sha256sum`-style file — and verifies every listed file:
+
+```bash
+python3 hash_checker.py --check checksums.txt
+# photos/a.jpg: OK
+# photos/b.jpg: FAILED
+# hash_checker: WARNING: 1 computed checksum(s) did NOT match
+
+python3 hash_checker.py --check checksums.txt --algo sha512
+python3 hash_checker.py --check sums.txt --hmac --key mysecret
+```
+
+Exit code `0` when every listed file matches, `1` when any file fails,
+cannot be read, or any line is improperly formatted. Blank lines are
+skipped. It accepts the two-space and one-space separators, the `*`
+binary-mode marker, and `\`-prefixed escaped names. Paths in the file
+are resolved relative to the current directory, like GNU `sha256sum
+--check`. `--check` cannot be combined with `--verify`, `--generate`,
+or file arguments — the checksum file is its argument.
+
 ## HMAC mode
 
 With `--hmac` the tool computes a keyed HMAC instead of a plain hash,
@@ -136,8 +159,8 @@ Exit codes:
 
 | Code | Meaning |
 | ---- | ------- |
-| `0`  | success, or hash **MATCH** in `--verify` mode |
-| `1`  | hash **MISMATCH** in `--verify` mode |
+| `0`  | success, or hash **MATCH** in `--verify` mode, or all checksums **OK** in `--check` mode |
+| `1`  | hash **MISMATCH** in `--verify` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode |
 | `2`  | usage error, missing/unreadable file, invalid `--verify` value, or a skipped entry while walking a directory |
 
 ## Honest limits
@@ -159,6 +182,10 @@ Exit codes:
   newline is escaped (`\` becomes `\\`, newline becomes `\n`) and the
   line is prefixed with `\`, so `sha256sum --check` accepts the output
   for those names too.
+- **Generated checksum files keep normal permissions.** `--generate`
+  writes atomically (temp file + rename) and the finished file keeps
+  the mode of a file it overwrites, or honours the umask for a new
+  file — it is not left owner-only (0600).
 - **Directories are walked recursively.** A directory argument hashes
   every regular file under it, sorted by path. Symlinked directories
   *inside* the tree are not followed (to avoid loops), and non-regular
@@ -168,9 +195,6 @@ Exit codes:
   all: passing a FIFO, socket, or device node directly (e.g. `/dev/zero`)
   is refused with "Not a regular file" instead of hanging forever.
   `--verify` accepts a single file only, never a directory.
-- **No reading of checksum files.** `--generate` writes `.sha256`-style
-  checksum files, but the tool does not read them back (use
-  `sha256sum --check` for that, or `--verify` for a single file).
 
 ## License
 

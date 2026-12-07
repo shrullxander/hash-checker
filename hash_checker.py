@@ -14,6 +14,8 @@ Usage:
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
     python hash_checker.py --generate checksums.txt --algo sha512 DIR
+    python hash_checker.py --check checksums.txt
+    python hash_checker.py --check checksums.txt --algo sha512
     python hash_checker.py --hmac --key SECRET FILE
     python hash_checker.py --hmac --key-file key.txt --algo sha256 FILE
     python hash_checker.py --hmac --key-env MY_KEY FILE
@@ -39,9 +41,18 @@ line is prefixed with "\\"), so the output stays one line per file and
 to a checksum file instead of printing them; the output file itself is
 never hashed, even when it sits inside a walked directory.
 
+--check reads a checksum file back (the files --generate writes, or
+any sha256sum-style file) and verifies every listed file, printing
+"<path>: OK" / "<path>: FAILED" / "<path>: FAILED open or read" per
+file. It accepts the two-space and one-space separators, the "*"
+binary-mode marker, and "\\"-prefixed escaped names, and --algo
+selects which digest length a line must have. Paths in the file are
+resolved relative to the current directory, like GNU sha256sum.
+
 Exit codes:
-    0  success / hash MATCH (verify mode)
-    1  hash MISMATCH (verify mode)
+    0  success / hash MATCH (verify mode) / all checksums OK (--check)
+    1  hash MISMATCH (verify mode) / a checksum FAILED, a listed file
+       could not be read, or a line was improperly formatted (--check)
     2  usage error, missing file, unreadable file, or skipped entry
 """
 
@@ -51,6 +62,7 @@ import argparse
 import hashlib
 import hmac
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -275,6 +287,24 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     return unique, problems
 
 
+def _target_mode(path: str) -> int:
+    """File mode for a file written by --generate.
+
+    tempfile.mkstemp() creates its temp file with mode 0600, so a
+    checksum file written through it used to end up owner-only even
+    when the umask allows group/other read — a checksum file meant to
+    be shared or checked by someone else was unreadable to them.
+    Keep the mode of a file being overwritten, and otherwise honour
+    the umask (0666 & ~umask) the way a plain open() would.
+    """
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        current_umask = os.umask(0)
+        os.umask(current_umask)
+        return 0o666 & ~current_umask
+
+
 def write_checksum_file(path: str, lines: list[str]) -> None:
     """Write checksum lines to *path*, atomically (temp file + os.replace).
 
@@ -288,6 +318,7 @@ def write_checksum_file(path: str, lines: list[str]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             for line in lines:
                 fh.write(line + "\n")
+        os.chmod(tmp_name, _target_mode(path))
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -295,6 +326,139 @@ def write_checksum_file(path: str, lines: list[str]) -> None:
         except OSError:
             pass
         raise
+
+
+# One "<hex>  <path>" line: the digest, then one or more spaces/tabs,
+# an optional "*" binary-mode marker, then the path (which may itself
+# contain spaces).
+CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]+)[ \t]+(\*?)(.*)$")
+
+
+def unescape_checksum_path(escaped: str) -> str:
+    """Undo GNU sha256sum filename escaping: "\\\\" -> "\\", "\\n" -> newline.
+
+    Only those two escapes are undone; any other backslash is left
+    alone, so a name that legitimately ends in a backslash followed by
+    some other character is not mangled.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(escaped):
+        char = escaped[i]
+        if char == "\\" and i + 1 < len(escaped) and escaped[i + 1] in ("\\", "n"):
+            out.append("\n" if escaped[i + 1] == "n" else "\\")
+            i += 2
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
+def parse_checksum_line(line: str) -> tuple[str, str] | None:
+    """Parse one checksum-file line into (digest, path), or None.
+
+    Accepts the two-space and one-space separators, the "*" binary-mode
+    marker, and "\\"-prefixed escaped names (backslash -> "\\\\",
+    newline -> "\\n", exactly like format_checksum_line() writes them).
+    Returns None for a line that is not a well-formed checksum line;
+    blank lines are the caller's job to skip before calling this.
+    """
+    text = line.rstrip("\n")
+    escaped = text.startswith("\\")
+    if escaped:
+        text = text[1:]
+    match = CHECKSUM_LINE_RE.match(text)
+    if not match:
+        return None
+    digest, _binary_marker, path = match.groups()
+    if not path:
+        return None
+    if escaped:
+        path = unescape_checksum_path(path)
+    return digest.lower(), path
+
+
+def check_checksums(path: str, algo: str, key: bytes | None = None) -> int:
+    """Verify every entry of the checksum file at *path*.
+
+    Prints "<path>: OK" / "<path>: FAILED" / "<path>: FAILED open or
+    read" per listed file on stdout, warnings for improperly formatted
+    lines on stderr, and returns 0 when every listed file matched, 1
+    when any file failed, could not be read, or any line was improperly
+    formatted, 2 when the checksum file itself cannot be read. An
+    empty checksum file checks nothing and returns 0, like GNU
+    sha256sum --check. In HMAC mode the expected value is the HMAC hex
+    digest, computed with the same key as --generate wrote.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError as exc:
+        print(f"error: --check: cannot read {path}: {exc}", file=sys.stderr)
+        return 2
+    except UnicodeDecodeError as exc:
+        print(
+            f"error: --check: {path} is not valid UTF-8 text: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+    expected_len = hashlib.new(algo).digest_size * 2
+    ok = failed = missing = bad = 0
+    for lineno, raw in enumerate(lines, start=1):
+        if not raw.strip():
+            continue  # blank lines are skipped, not errors
+        parsed = parse_checksum_line(raw)
+        if parsed is None:
+            print(
+                f"hash_checker: {path}:{lineno}: improperly formatted "
+                "line (skipped)",
+                file=sys.stderr,
+            )
+            bad += 1
+            continue
+        digest, file_path = parsed
+        if (
+            len(digest) != expected_len
+            or not all(c in "0123456789abcdef" for c in digest)
+        ):
+            print(
+                f"hash_checker: {path}:{lineno}: improperly formatted "
+                f"line (digest is {len(digest)} hex chars but {algo} "
+                f"produces {expected_len}) (skipped)",
+                file=sys.stderr,
+            )
+            bad += 1
+            continue
+        try:
+            actual = compute_hash(file_path, algo, key)
+        except OSError:
+            print(f"{file_path}: FAILED open or read")
+            missing += 1
+            continue
+        if hmac.compare_digest(actual, digest):
+            print(f"{file_path}: OK")
+            ok += 1
+        else:
+            print(f"{file_path}: FAILED")
+            failed += 1
+    if bad:
+        print(
+            f"hash_checker: WARNING: {bad} line(s) improperly formatted",
+            file=sys.stderr,
+        )
+    if failed:
+        print(
+            f"hash_checker: WARNING: {failed} computed checksum(s) "
+            "did NOT match",
+            file=sys.stderr,
+        )
+    if missing:
+        print(
+            f"hash_checker: WARNING: {missing} listed file(s) could "
+            "not be read",
+            file=sys.stderr,
+        )
+    return 1 if (failed or missing or bad) else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -307,10 +471,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "files",
         metavar="PATH",
-        nargs="+",
+        nargs="*",
         help="one or more files or directories to hash; directories are "
         "walked recursively and every regular file under them is hashed "
-        "(sorted by path)",
+        "(sorted by path). Not used with --check.",
     )
     parser.add_argument(
         "--algo",
@@ -338,6 +502,17 @@ def build_parser() -> argparse.ArgumentParser:
         "escaping as stdout). The output file itself is never hashed, "
         "even when it sits inside a walked directory. Cannot be combined "
         "with --verify; on any hashing error nothing is written.",
+    )
+    parser.add_argument(
+        "--check",
+        metavar="PATH",
+        default=None,
+        help="read a checksum file (the kind --generate writes, or any "
+        "sha256sum-style file) and verify every listed file, printing "
+        "'<path>: OK' / '<path>: FAILED' per file. Paths are resolved "
+        "relative to the current directory. Cannot be combined with "
+        "--verify, --generate, or PATH arguments; --algo selects which "
+        "digest length a line must have.",
     )
     parser.add_argument(
         "--hmac",
@@ -391,6 +566,28 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     label = f"hmac-{args.algo}" if key is not None else args.algo
+
+    if args.check is not None:
+        if args.verify is not None:
+            print(
+                "error: --check and --verify cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
+        if args.generate is not None:
+            print(
+                "error: --check and --generate cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
+        if args.files:
+            print(
+                "error: --check takes no PATH arguments — the checksum "
+                "file is its argument",
+                file=sys.stderr,
+            )
+            return 2
+        return check_checksums(args.check, args.algo, key)
 
     if args.verify is not None and args.generate is not None:
         print(
@@ -460,6 +657,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  expected: {expected}")
         print(f"  actual:   {digest}")
         return 1
+
+    if not args.files:
+        print("error: expected at least one PATH to hash", file=sys.stderr)
+        return 2
 
     files, problems = collect_files(args.files)
 

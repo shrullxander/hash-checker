@@ -7,7 +7,7 @@ Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1),
 the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
 escaping, the duplicate-path dedupe, the --generate checksum-file mode,
-and the non-regular-file refusals.
+the --check checksum-file mode, and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -19,6 +19,7 @@ import hmac
 import io
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -456,6 +457,165 @@ class GenerateTest(unittest.TestCase):
         res = run_cli(["--generate", out, path])
         self.assertEqual(res.code, 2)
         self.assertIn("cannot write", res.err)
+
+    def test_generate_output_has_normal_permissions(self):
+        # --generate writes through a mkstemp temp file, which is born
+        # mode 0600; the finished checksum file used to stay 0600 too,
+        # unreadable to anyone but the owner. A new file must honour
+        # the umask instead, and overwriting a file must keep its mode.
+        path = self.write("a.txt", b"abc")
+        out = os.path.join(self.dir, "checksums.txt")
+        current_umask = os.umask(0)
+        os.umask(current_umask)
+        try:
+            expected = 0o666 & ~current_umask
+            res = run_cli(["--generate", out, path])
+            self.assertEqual(res.code, 0, res.err)
+            self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), expected)
+            # Overwriting keeps the existing file's mode.
+            os.chmod(out, 0o640)
+            res = run_cli(["--generate", out, path])
+            self.assertEqual(res.code, 0, res.err)
+            self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o640)
+        finally:
+            os.umask(current_umask)
+
+
+class CheckTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def generate(self, *paths: str, extra: list[str] | None = None) -> str:
+        out = os.path.join(self.dir, "checksums.txt")
+        res = run_cli(["--generate", out, *(extra or []), *paths])
+        self.assertEqual(res.code, 0, res.err)
+        return out
+
+    def test_check_all_ok(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("sub/b.txt", b"def")
+        sums = self.generate(a, b)
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{a}: OK\n{b}: OK\n")
+        self.assertEqual(res.err, "")
+
+    def test_check_detects_tampered_file(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"def")
+        sums = self.generate(a, b)
+        with open(b, "wb") as fh:
+            fh.write(b"tampered")
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.out, f"{a}: OK\n{b}: FAILED\n")
+        self.assertIn("1 computed checksum(s) did NOT match", res.err)
+
+    def test_check_missing_listed_file(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"def")
+        sums = self.generate(a, b)
+        os.unlink(b)
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.out, f"{a}: OK\n{b}: FAILED open or read\n")
+        self.assertIn("1 listed file(s) could not be read", res.err)
+
+    def test_check_improperly_formatted_line(self):
+        a = self.write("a.txt", b"abc")
+        sums = self.generate(a)
+        with open(sums, "a", encoding="utf-8") as fh:
+            fh.write("this is not a checksum line\n")
+            fh.write("\n")  # a blank line is skipped, not an error
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.out, f"{a}: OK\n")
+        self.assertIn("improperly formatted", res.err)
+        self.assertIn("WARNING: 1 line(s) improperly formatted", res.err)
+
+    def test_check_wrong_length_digest_is_improperly_formatted(self):
+        a = self.write("a.txt", b"abc")
+        sums = self.generate(a)
+        res = run_cli(["--check", sums, "--algo", "sha512"])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.out, "")
+        self.assertIn("improperly formatted", res.err)
+        self.assertIn("digest is 64 hex chars but sha512 produces 128",
+                      res.err)
+
+    def test_check_with_sha512(self):
+        a = self.write("a.txt", b"abc")
+        sums = self.generate(a, extra=["--algo", "sha512"])
+        res = run_cli(["--check", sums, "--algo", "sha512"])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{a}: OK\n")
+
+    def test_check_accepts_binary_marker_and_one_space(self):
+        a = self.write("a.txt", b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        sums = os.path.join(self.dir, "sums.txt")
+        # GNU binary mode ("*" marker) and one-space separator.
+        Path(sums).write_text(f"{digest} *{a}\n", encoding="utf-8")
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{a}: OK\n")
+
+    def test_check_escaped_filename_roundtrip(self):
+        # A filename with a newline is escaped with a "\" prefix by
+        # --generate; --check must unescape it to find the file.
+        weird = self.write("a\nb.txt", b"abc")
+        sums = self.generate(weird)
+        raw = Path(sums).read_text(encoding="utf-8")
+        self.assertTrue(raw.startswith("\\"), raw)
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{weird}: OK\n")
+
+    def test_check_hmac(self):
+        a = self.write("a.txt", RFC4231_TC2_DATA)
+        sums = self.generate(a, extra=["--hmac", "--key", "Jefe"])
+        res = run_cli(["--check", sums, "--hmac", "--key", "Jefe"])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{a}: OK\n")
+        # The same file with the wrong key must fail, not match.
+        res = run_cli(["--check", sums, "--hmac", "--key", "wrong"])
+        self.assertEqual(res.code, 1)
+        self.assertIn(f"{a}: FAILED", res.out)
+
+    def test_check_empty_file_is_ok(self):
+        sums = os.path.join(self.dir, "empty.txt")
+        Path(sums).write_text("", encoding="utf-8")
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "")
+
+    def test_check_rejects_combos_and_missing_file(self):
+        a = self.write("a.txt", b"abc")
+        res = run_cli(["--check", "nope.txt"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot read", res.err)
+        res = run_cli(["--check", "x.txt", "--verify", "0" * 64, a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        res = run_cli(["--check", "x.txt", a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("takes no PATH arguments", res.err)
+
+    def test_no_paths_is_usage_error(self):
+        res = run_cli([])
+        self.assertEqual(res.code, 2)
+        self.assertIn("expected at least one PATH", res.err)
 
 
 if __name__ == "__main__":
