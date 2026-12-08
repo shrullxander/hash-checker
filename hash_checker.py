@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hash-checker: compute and verify file checksums (sha256 / sha512 / blake2b / md5 / sha1).
+"""hash-checker: compute and verify file checksums (sha256 / sha512 / blake2b / md5 / sha1 / sha3_256 / sha3_512).
 
 Stdlib only. Python 3.10+.
 
@@ -10,6 +10,8 @@ Usage:
     python hash_checker.py --algo sha1 FILE
     python hash_checker.py --algo sha512 FILE
     python hash_checker.py --algo blake2b FILE
+    python hash_checker.py --algo sha3_256 FILE
+    python hash_checker.py --algo sha3_512 FILE
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
@@ -67,7 +69,7 @@ import stat
 import sys
 import tempfile
 
-SUPPORTED_ALGOS = ("sha256", "sha512", "blake2b", "md5", "sha1")
+SUPPORTED_ALGOS = ("sha256", "sha512", "blake2b", "md5", "sha1", "sha3_256", "sha3_512")
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
 
@@ -328,10 +330,19 @@ def write_checksum_file(path: str, lines: list[str]) -> None:
         raise
 
 
-# One "<hex>  <path>" line: the digest, then one or more spaces/tabs,
-# an optional "*" binary-mode marker, then the path (which may itself
-# contain spaces).
-CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]+)[ \t]+(\*?)(.*)$")
+# One "<hex>  <path>" line: the digest, then the separator, then the
+# path (which may itself contain spaces). The separator is exactly one
+# blank plus an optional "*" binary-mode marker plus one more blank
+# for the two-space form — never a run of blanks. A greedy "[ \t]+"
+# used to eat the leading blanks of a filename that itself starts
+# with a space or a tab, so "--check" looked for "foo.txt" when the
+# file was really " foo.txt" and reported "FAILED open or read", even
+# though GNU sha256sum --check accepts the same line. Consuming the
+# separator character-by-character keeps a leading blank in the
+# filename. (A one-space separator in front of a tab-leading filename
+# stays ambiguous — the tab is read as the second separator blank —
+# exactly like GNU, which also consumes two characters there.)
+CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]+)[ \t](\*?)[ \t]?(.*)$")
 
 
 def unescape_checksum_path(escaped: str) -> str:
@@ -360,6 +371,9 @@ def parse_checksum_line(line: str) -> tuple[str, str] | None:
     Accepts the two-space and one-space separators, the "*" binary-mode
     marker, and "\\"-prefixed escaped names (backslash -> "\\\\",
     newline -> "\\n", exactly like format_checksum_line() writes them).
+    A filename that starts with a space or a tab is kept intact: the
+    separator is consumed character-by-character, not as a run of
+    blanks, so the name's own leading blank is never eaten.
     Returns None for a line that is not a well-formed checksum line;
     blank lines are the caller's job to skip before calling this.
     """
@@ -465,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hash_checker",
         description="Compute and verify file checksums "
-        "(sha256 / sha512 / blake2b / md5 / sha1). "
+        "(sha256 / sha512 / blake2b / md5 / sha1 / sha3_256 / sha3_512). "
         "Directories are hashed recursively.",
     )
     parser.add_argument(
@@ -480,8 +494,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--algo",
         choices=SUPPORTED_ALGOS,
         default="sha256",
-        help="hash algorithm (default: sha256). sha512 and blake2b "
-        "produce 128-hex-char digests; md5/sha1 are offered only "
+        help="hash algorithm (default: sha256). sha512, blake2b and "
+        "sha3_512 produce 128-hex-char digests; sha3_256 produces a "
+        "64-hex-char digest like sha256; md5/sha1 are offered only "
         "because publishers still ship those checksums.",
     )
     parser.add_argument(

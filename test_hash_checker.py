@@ -3,7 +3,8 @@
 
 Run:  python3 -m unittest test_hash_checker -v
 
-Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1),
+Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1 /
+sha3_256 / sha3_512),
 the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
 escaping, the duplicate-path dedupe, the --generate checksum-file mode,
@@ -119,6 +120,29 @@ class HashCheckerTest(unittest.TestCase):
             self.assertEqual(len(digest), 128, algo)  # 64-byte digests
             self.assertEqual(res.out.split()[0], digest, algo)
 
+    def test_plain_sha3_256_and_sha3_512_match_hashlib(self):
+        path = self.write("a.txt", b"abc")
+        for algo, expected_len in (("sha3_256", 64), ("sha3_512", 128)):
+            res = run_cli(["--algo", algo, path])
+            self.assertEqual(res.code, 0, algo)
+            digest = hashlib.new(algo, b"abc").hexdigest()
+            self.assertEqual(len(digest), expected_len, algo)
+            self.assertEqual(res.out.split()[0], digest, algo)
+
+    def test_verify_sha3_512(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.sha3_512(b"abc").hexdigest()
+        self.assertEqual(
+            run_cli(["--verify", digest, "--algo", "sha3_512", path]).code, 0
+        )
+        self.assertEqual(
+            run_cli(["--verify", "0" * 128, "--algo", "sha3_512", path]).code, 1
+        )
+        # A sha256-length hash is the wrong length for sha3_512.
+        res = run_cli(["--verify", "0" * 64, "--algo", "sha3_512", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("wrong length", res.err)
+
     def test_verify_sha512_and_blake2b(self):
         path = self.write("a.txt", b"abc")
         for algo in ("sha512", "blake2b"):
@@ -198,6 +222,15 @@ class HashCheckerTest(unittest.TestCase):
                           "--verify", res.out.split()[0], data])
             self.assertEqual(ok.code, 0, algo)
             self.assertIn(f"hmac-{algo}", ok.out, algo)
+
+    def test_hmac_sha3_256_matches_stdlib(self):
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        res = run_cli(["--hmac", "--algo", "sha3_256", "--key", "Jefe", data])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(
+            res.out.split()[0],
+            hmac.new(b"Jefe", RFC4231_TC2_DATA, "sha3_256").hexdigest(),
+        )
 
     def test_key_arg_implies_hmac_mode(self):
         # --key alone (no --hmac flag) still computes an HMAC.
@@ -560,6 +593,34 @@ class CheckTest(unittest.TestCase):
         res = run_cli(["--check", sums, "--algo", "sha512"])
         self.assertEqual(res.code, 0, res.err)
         self.assertEqual(res.out, f"{a}: OK\n")
+
+    def test_check_with_sha3_512(self):
+        a = self.write("a.txt", b"abc")
+        sums = self.generate(a, extra=["--algo", "sha3_512"])
+        res = run_cli(["--check", sums, "--algo", "sha3_512"])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{a}: OK\n")
+
+    def test_check_leading_space_and_tab_filename_roundtrip(self):
+        # A filename starting with a space or a tab used to fail
+        # --check: the separator regex "[ \t]+" ate the name's own
+        # leading blank, so the tool looked for "foo.txt" instead of
+        # " foo.txt" and reported "FAILED open or read" — while GNU
+        # sha256sum --check accepted the very same lines.
+        spacey = self.write(" foo.txt", b"abc")
+        tabby = self.write("\tbar.txt", b"def")
+        sums = self.generate(spacey, tabby)
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        # "\t" (0x09) sorts before " " (0x20), so the tab file is first.
+        self.assertEqual(res.out, f"{tabby}: OK\n{spacey}: OK\n")
+        # GNU agrees with our output for these sha256 lines too.
+        if shutil.which("sha256sum"):
+            check = subprocess.run(
+                ["sha256sum", "--check", sums],
+                capture_output=True, cwd=self.dir,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr.decode())
 
     def test_check_accepts_binary_marker_and_one_space(self):
         a = self.write("a.txt", b"abc")

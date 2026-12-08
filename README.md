@@ -1,7 +1,7 @@
 # hash-checker
 
 A tiny, dependency-free CLI to compute and verify file checksums
-(`sha256`, `sha512`, `blake2b`, `md5`, `sha1`) — and, with `--hmac`, keyed HMAC digests using
+(`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
 
 ## Install
@@ -24,12 +24,15 @@ python3 hash_checker.py --algo md5 file.zip
 python3 hash_checker.py --algo sha1 a.txt b.txt c.txt
 python3 hash_checker.py --algo sha512 file.iso
 python3 hash_checker.py --algo blake2b file.iso
+python3 hash_checker.py --algo sha3_256 file.iso
+python3 hash_checker.py --algo sha3_512 file.iso
 ```
 
-`sha512` and `blake2b` produce 128-hex-character digests (64-byte
-digests); `--verify` checks the length and rejects a hash of the wrong
-size, so passing a sha256 hash with `--algo sha512` fails loudly
-instead of reporting a mismatch.
+`sha512`, `blake2b`, and `sha3_512` produce 128-hex-character digests (64-byte
+digests); `sha3_256` produces a 64-hex-character digest like `sha256`.
+`--verify` checks the length and rejects a hash of the wrong size, so
+passing a sha256 hash with `--algo sha512` fails loudly instead of
+reporting a mismatch.
 
 Hash a whole directory tree, recursively — one line per file, sorted by
 path (directories passed as symlinks are followed, like symlinked files):
@@ -106,7 +109,10 @@ python3 hash_checker.py --check sums.txt --hmac --key mysecret
 Exit code `0` when every listed file matches, `1` when any file fails,
 cannot be read, or any line is improperly formatted. Blank lines are
 skipped. It accepts the two-space and one-space separators, the `*`
-binary-mode marker, and `\`-prefixed escaped names. Paths in the file
+binary-mode marker, and `\`-prefixed escaped names. A filename that
+starts with a space or a tab round-trips correctly — the separator is
+read character-by-character, so the name's own leading blank is never
+mistaken for part of the separator. Paths in the file
 are resolved relative to the current directory, like GNU `sha256sum
 --check`. `--check` cannot be combined with `--verify`, `--generate`,
 or file arguments — the checksum file is its argument.
@@ -114,7 +120,8 @@ or file arguments — the checksum file is its argument.
 ## HMAC mode
 
 With `--hmac` the tool computes a keyed HMAC instead of a plain hash,
-using `--algo` (default `sha256`; `sha512`, `blake2b`, `md5` and `sha1` also work). The key
+using `--algo` (default `sha256`; `sha512`, `blake2b`, `md5`, `sha1`,
+`sha3_256`, and `sha3_512` also work). The key
 comes from exactly one source:
 
 ```bash
