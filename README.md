@@ -119,10 +119,28 @@ python3 hash_checker.py --generate checksums.txt --algo sha512 src/
 sha256sum --check checksums.txt
 ```
 
-Filenames containing a backslash or a newline are escaped the way GNU
-`sha256sum` does it (backslash becomes `\\`, newline becomes `\n`, and
-the line is prefixed with `\`), so the output stays one line per file
+Filenames containing a backslash, a newline, or a carriage return are
+escaped the way GNU `sha256sum` does it (backslash becomes `\\`, newline
+becomes `\n`, and the line is prefixed with `\`), plus a carriage return
+becomes `\r` — GNU does not escape that one, but a raw CR split the line
+on read here, so a filename containing one could never round-trip
+through `--generate`/`--check`. The output stays one line per file
 and `--check` keeps working for those names too.
+
+Skip files while walking a directory with `--exclude PATTERN`
+(repeatable): the pattern matches the file name (`*.log`) or the path
+relative to the walked directory (`sub/*.tmp`). Excluded files are
+skipped silently — they are not reported as problems — and the option
+also applies to files named explicitly. It composes with `--generate`
+(the excluded files are simply not written to the checksum file) but
+cannot be combined with `--check` or `--verify`, which do not walk
+directories. If every file is excluded, the run fails with a clean
+error instead of exiting 0 with no output:
+
+```bash
+python3 hash_checker.py --exclude "*.log" --exclude "build/*" photos/
+python3 hash_checker.py --generate checksums.txt --exclude "*.tmp" src/
+```
 
 ## Checking a checksum file
 
@@ -148,7 +166,7 @@ read character-by-character, so the name's own leading blank is never
 mistaken for part of the separator. Paths in the file
 are resolved relative to the current directory, like GNU `sha256sum
 --check`. `--check` cannot be combined with `--verify`, `--generate`,
-or file arguments — the checksum file is its argument. For the shake
+`--exclude`, or file arguments — the checksum file is its argument. For the shake
 algorithms, `--check` expects the `--digest-length` the file was
 generated with (default 32 bytes); a line whose digest has any other
 length is reported as improperly formatted.

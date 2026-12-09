@@ -7,7 +7,8 @@ Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1 /
 sha3_256 / sha3_512 / shake_128 / shake_256),
 the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
-escaping, the duplicate-path dedupe, the --generate checksum-file mode,
+escaping (including carriage returns), the --exclude glob, the
+duplicate-path dedupe, the --generate checksum-file mode,
 the --check checksum-file mode, and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
@@ -345,6 +346,27 @@ class HashCheckerTest(unittest.TestCase):
                 input=res.out.encode(), capture_output=True, cwd=self.dir,
             )
             self.assertEqual(check.returncode, 0, check.stderr.decode())
+
+    def test_carriage_return_in_filename_escapes_and_roundtrips(self):
+        # REGRESSION: a filename containing \r used to break the
+        # --generate/--check roundtrip — the raw CR split the checksum
+        # line in two on read (universal newlines), so --check reported
+        # "FAILED open or read" for the first half and "improperly
+        # formatted" for the second. It is now escaped as \r, like \n.
+        name = "weird\rname.txt"
+        path = self.write(name, b"x")
+        res = run_cli([path])
+        self.assertEqual(res.code, 0)
+        lines = res.out.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("\\"))
+        self.assertIn("weird\\rname.txt", lines[0])
+        out = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--generate", out, path])
+        self.assertEqual(res.code, 0, res.err)
+        res = run_cli(["--check", out])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(": OK", res.out)
 
     def test_plain_filename_not_escaped(self):
         path = self.write("normal.txt", b"z")
@@ -873,6 +895,93 @@ class NonUtf8FilenameTest(unittest.TestCase):
                 hashlib.sha256(b"abc").hexdigest().encode() + b"  "
             )
         )
+
+
+class ExcludeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def test_exclude_by_file_name_glob(self):
+        a = self.write("a.txt", b"a")
+        self.write("b.log", b"b")
+        c = self.write("c.txt", b"c")
+        res = run_cli(["--exclude", "*.log", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(a, res.out)
+        self.assertIn(c, res.out)
+        self.assertNotIn("b.log", res.out)
+        self.assertNotIn("skipped", res.err)  # silent, not a problem
+
+    def test_exclude_by_relative_path(self):
+        keep = self.write("sub/keep.txt", b"k")
+        self.write("sub/drop.tmp", b"d")
+        top = self.write("top.tmp", b"t")
+        res = run_cli(["--exclude", "sub/*.tmp", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(keep, res.out)
+        self.assertIn(top, res.out)  # only sub/*.tmp is excluded
+        self.assertNotIn("drop.tmp", res.out)
+
+    def test_exclude_is_repeatable(self):
+        a = self.write("a.txt", b"a")
+        self.write("b.log", b"b")
+        self.write("c.tmp", b"c")
+        res = run_cli(
+            ["--exclude", "*.log", "--exclude", "*.tmp", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(a, res.out)
+        self.assertNotIn("b.log", res.out)
+        self.assertNotIn("c.tmp", res.out)
+
+    def test_exclude_applies_to_explicit_files_too(self):
+        a = self.write("a.txt", b"a")
+        b = self.write("b.log", b"b")
+        res = run_cli(["--exclude", "*.log", a, b])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(a, res.out)
+        self.assertNotIn("b.log", res.out)
+
+    def test_exclude_everything_is_an_error(self):
+        self.write("a.log", b"a")
+        self.write("b.log", b"b")
+        res = run_cli(["--exclude", "*.log", self.dir])
+        self.assertEqual(res.code, 2)
+        self.assertIn("excluded every file", res.err)
+
+    def test_exclude_composes_with_generate(self):
+        a = self.write("a.txt", b"a")
+        self.write("b.log", b"b")
+        out = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--generate", out, "--exclude", "*.log", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("Wrote 1 checksum(s)", res.out)
+        lines = Path(out).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("  " + a))
+        res = run_cli(["--check", out])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(": OK", res.out)
+
+    def test_exclude_rejected_with_check_and_verify(self):
+        a = self.write("a.txt", b"a")
+        res = run_cli(["--check", "sums.txt", "--exclude", "*.log"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--exclude cannot be combined with --check", res.err)
+        digest = hashlib.sha256(b"a").hexdigest()
+        res = run_cli(["--verify", digest, "--exclude", "*.log", a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--exclude cannot be combined with --verify", res.err)
 
 
 if __name__ == "__main__":

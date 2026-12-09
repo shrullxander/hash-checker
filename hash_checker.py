@@ -18,8 +18,10 @@ Usage:
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
     python hash_checker.py --generate checksums.txt --algo sha512 DIR
+    python hash_checker.py --generate checksums.txt --exclude "*.log" DIR
     python hash_checker.py --check checksums.txt
     python hash_checker.py --check checksums.txt --algo sha512
+    python hash_checker.py --exclude "*.tmp" --exclude "build/*" DIR
     python hash_checker.py --hmac --key SECRET FILE
     python hash_checker.py --hmac --key-file key.txt --algo sha256 FILE
     python hash_checker.py --hmac --key-env MY_KEY FILE
@@ -44,12 +46,24 @@ sha256). The key is never printed, logged, or written to any file: it
 only lives in memory while hashing. Prefer --key-file or --key-env over
 --key, because a --key value shows up in shell history and process lists.
 
-Filenames containing a backslash or a newline are escaped the way GNU
-sha256sum does it (backslash -> "\\\\", newline -> "\\n", and the whole
-line is prefixed with "\\"), so the output stays one line per file and
-"sha256sum --check" keeps working. --generate writes those same lines
-to a checksum file instead of printing them; the output file itself is
-never hashed, even when it sits inside a walked directory.
+Filenames containing a backslash, a newline, or a carriage return are
+escaped the way GNU sha256sum does it (backslash -> "\\\\", newline ->
+"\\n", and the whole line is prefixed with "\\"), plus a carriage
+return -> "\\r", which GNU does not escape: a raw CR in a checksum
+line used to split the line on read (universal newlines) and break
+the --generate/--check roundtrip for a filename containing one. With
+the escaping the output stays one line per file and "sha256sum --check"
+keeps working for the backslash/newline cases. --generate writes those
+same lines to a checksum file instead of printing them; the output file
+itself is never hashed, even when it sits inside a walked directory.
+
+--exclude PATTERN (repeatable) skips files matching a glob while
+walking directories: the pattern matches the file name ("*.log") or
+the path relative to the walked directory ("sub/*.tmp"). Excluded
+files are skipped silently (they are not reported as problems) and
+the exclusion also applies to files named explicitly. It composes
+with --generate; it cannot be combined with --check or --verify,
+which do not walk directories.
 
 --check reads a checksum file back (the files --generate writes, or
 any sha256sum-style file) and verifies every listed file, printing
@@ -69,6 +83,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import hmac
 import os
@@ -267,15 +282,24 @@ def load_key(args: argparse.Namespace) -> bytes | None:
 def format_checksum_line(digest: str, path: str) -> str:
     """Format one "<digest>  <path>" output line, GNU sha256sum style.
 
-    Filenames containing a backslash or a newline are escaped
-    (backslash -> "\\\\", newline -> "\\n") and the whole line is
-    prefixed with "\\", exactly like GNU coreutils does. Without that,
-    a newline in a filename splits the output into two lines and
-    "sha256sum --check" rejects the result as improperly formatted.
-    Plain filenames are emitted unchanged.
+    Filenames containing a backslash, a newline, or a carriage return
+    are escaped (backslash -> "\\\\", newline -> "\\n", carriage return
+    -> "\\r") and the whole line is prefixed with "\\", exactly like
+    GNU coreutils does for backslash and newline. The carriage return
+    is this tool's own extension: GNU leaves a raw CR in place, but
+    this tool reads checksum files with universal newlines, so a raw
+    CR split the line in two on read and a filename containing one
+    could never round-trip through --generate/--check. Without the
+    escaping, a newline in a filename splits the output into two
+    lines and "sha256sum --check" rejects the result as improperly
+    formatted. Plain filenames are emitted unchanged.
     """
-    if "\\" in path or "\n" in path:
-        escaped = path.replace("\\", "\\\\").replace("\n", "\\n")
+    if "\\" in path or "\n" in path or "\r" in path:
+        escaped = (
+            path.replace("\\", "\\\\")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+        )
         return f"\\{digest}  {escaped}"
     return f"{digest}  {path}"
 
@@ -295,7 +319,25 @@ def describe_error(path: str, exc: OSError) -> str:
     return str(exc) or exc.__class__.__name__
 
 
-def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+def _matches_exclude(path: str, rel: str, patterns: list[str]) -> bool:
+    """True when *path* matches any --exclude glob.
+
+    A pattern matches the file's base name ("*.log") or its path
+    relative to the walked directory ("sub/*.tmp", always with "/"
+    separators). Matching is fnmatch, so "*" does not cross "/":
+    "sub/*.tmp" matches "sub/a.tmp" but not "sub/deep/b.tmp".
+    """
+    candidates = {os.path.basename(path), rel.replace(os.sep, "/")}
+    return any(
+        fnmatch.fnmatch(candidate, pattern)
+        for candidate in candidates
+        for pattern in patterns
+    )
+
+
+def collect_files(
+    paths: list[str], exclude: list[str] | None = None
+) -> tuple[list[str], list[tuple[str, str]], int]:
     """Expand CLI *paths* into a sorted list of regular files to hash.
 
     Directories are walked recursively; plain files are taken as-is.
@@ -303,17 +345,25 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     file hashes as its target; a symlinked directory is walked as its
     target).
 
-    Returns (files, problems): *files* is sorted by path string so
-    output is deterministic, with duplicates removed — the same file
-    given twice, or once directly and once inside a walked directory,
-    is hashed once, not twice; *problems* lists (path, reason) for
-    entries that were skipped — symlinked directories inside a walked
-    tree (not followed, to avoid loops), non-regular files, broken
-    symlinks, and directories that could not be listed. The caller
-    reports each problem; nothing is skipped silently.
+    Returns (files, problems, excluded): *files* is sorted by path
+    string so output is deterministic, with duplicates removed — the
+    same file given twice, or once directly and once inside a walked
+    directory, is hashed once, not twice; *problems* lists (path,
+    reason) for entries that were skipped — symlinked directories
+    inside a walked tree (not followed, to avoid loops), non-regular
+    files, broken symlinks, and directories that could not be listed.
+    The caller reports each problem; nothing is skipped silently.
+    *excluded* counts the files --exclude removed: an exclusion is a
+    user request, not a problem, so excluded files are skipped
+    silently and never appear in *problems*. *exclude* is a list of
+    fnmatch globs; each is matched against the file's base name and
+    against its path relative to the walked directory (for a file
+    named explicitly, the path as given on the command line).
     """
     files: list[str] = []
     problems: list[tuple[str, str]] = []
+    excluded = 0
+    patterns = exclude or []
 
     def on_walk_error(exc: OSError) -> None:
         name = getattr(exc, "filename", None) or "<unknown>"
@@ -336,7 +386,11 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
                 filenames.sort()
                 for filename in filenames:
                     full = os.path.join(root, filename)
-                    if os.path.islink(full) and not os.path.exists(full):
+                    if patterns and _matches_exclude(
+                        full, os.path.relpath(full, path), patterns
+                    ):
+                        excluded += 1
+                    elif os.path.islink(full) and not os.path.exists(full):
                         problems.append(
                             (full, "Broken symlink (target does not exist)")
                         )
@@ -349,6 +403,8 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
                         )
                     else:
                         files.append(full)
+        elif patterns and _matches_exclude(path, path, patterns):
+            excluded += 1
         else:
             files.append(path)
 
@@ -367,7 +423,7 @@ def collect_files(paths: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
             continue
         seen.add(key)
         unique.append(path)
-    return unique, problems
+    return unique, problems, excluded
 
 
 def _target_mode(path: str) -> int:
@@ -435,9 +491,10 @@ CHECKSUM_LINE_RE = re.compile(r"^([0-9a-fA-F]+)[ \t](\*?)[ \t]?(.*)$")
 
 
 def unescape_checksum_path(escaped: str) -> str:
-    """Undo GNU sha256sum filename escaping: "\\\\" -> "\\", "\\n" -> newline.
+    """Undo GNU sha256sum filename escaping: "\\\\" -> "\\", "\\n" ->
+    newline, "\\r" -> carriage return.
 
-    Only those two escapes are undone; any other backslash is left
+    Only those three escapes are undone; any other backslash is left
     alone, so a name that legitimately ends in a backslash followed by
     some other character is not mangled.
     """
@@ -445,8 +502,11 @@ def unescape_checksum_path(escaped: str) -> str:
     i = 0
     while i < len(escaped):
         char = escaped[i]
-        if char == "\\" and i + 1 < len(escaped) and escaped[i + 1] in ("\\", "n"):
-            out.append("\n" if escaped[i + 1] == "n" else "\\")
+        if char == "\\" and i + 1 < len(escaped) and escaped[i + 1] in (
+            "\\", "n", "r",
+        ):
+            nxt = escaped[i + 1]
+            out.append("\n" if nxt == "n" else "\r" if nxt == "r" else "\\")
             i += 2
         else:
             out.append(char)
@@ -459,7 +519,8 @@ def parse_checksum_line(line: str) -> tuple[str, str] | None:
 
     Accepts the two-space and one-space separators, the "*" binary-mode
     marker, and "\\"-prefixed escaped names (backslash -> "\\\\",
-    newline -> "\\n", exactly like format_checksum_line() writes them).
+    newline -> "\\n", carriage return -> "\\r", exactly like
+    format_checksum_line() writes them).
     A filename that starts with a space or a tab is kept intact: the
     separator is consumed character-by-character, not as a run of
     blanks, so the name's own leading blank is never eaten.
@@ -646,6 +707,17 @@ def build_parser() -> argparse.ArgumentParser:
         "digest length a line must have.",
     )
     parser.add_argument(
+        "--exclude",
+        metavar="PATTERN",
+        action="append",
+        default=None,
+        help="skip files matching this glob when walking directories "
+        "(repeatable): the pattern matches the file name ('*.log') or "
+        "the path relative to the walked directory ('sub/*.tmp'). "
+        "Excluded files are skipped silently. Cannot be combined with "
+        "--check or --verify; composes with --generate.",
+    )
+    parser.add_argument(
         "--hmac",
         action="store_true",
         help="compute a keyed HMAC instead of a plain hash, using --algo "
@@ -736,6 +808,14 @@ def main(argv: list[str] | None = None) -> int:
         label += f"-{digest_length}"
 
     if args.check is not None:
+        if args.exclude:
+            print(
+                "error: --exclude cannot be combined with --check "
+                "(--check reads paths from the checksum file, it does "
+                "not walk directories)",
+                file=sys.stderr,
+            )
+            return 2
         if args.verify is not None:
             print(
                 "error: --check and --verify cannot be combined",
@@ -760,6 +840,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify is not None and args.generate is not None:
         print(
             "error: --verify and --generate cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify is not None and args.exclude:
+        print(
+            "error: --exclude cannot be combined with --verify "
+            "(--verify hashes exactly one named file)",
             file=sys.stderr,
         )
         return 2
@@ -830,13 +918,22 @@ def main(argv: list[str] | None = None) -> int:
         print("error: expected at least one PATH to hash", file=sys.stderr)
         return 2
 
-    files, problems = collect_files(args.files)
+    files, problems, excluded = collect_files(args.files, exclude=args.exclude)
 
     if args.generate is not None:
         # Never hash the output file itself: it would be a stale hash
         # of the previous contents, or of a half-written file.
         out_abs = os.path.realpath(args.generate)
         files = [p for p in files if os.path.realpath(p) != out_abs]
+
+    if not files and not problems and excluded:
+        # Every candidate was excluded: say so instead of exiting 0
+        # with no output, the way an empty directory does.
+        print(
+            "error: --exclude excluded every file to hash",
+            file=sys.stderr,
+        )
+        return 2
 
     had_error = False
     for path, reason in problems:
