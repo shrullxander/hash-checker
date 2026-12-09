@@ -1,7 +1,8 @@
 # hash-checker
 
 A tiny, dependency-free CLI to compute and verify file checksums
-(`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`) — and, with `--hmac`, keyed HMAC digests using
+(`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`,
+`shake_128`, `shake_256`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
 
 ## Install
@@ -26,6 +27,8 @@ python3 hash_checker.py --algo sha512 file.iso
 python3 hash_checker.py --algo blake2b file.iso
 python3 hash_checker.py --algo sha3_256 file.iso
 python3 hash_checker.py --algo sha3_512 file.iso
+python3 hash_checker.py --algo shake_128 file.iso
+python3 hash_checker.py --algo shake_256 --digest-length 64 file.iso
 ```
 
 `sha512`, `blake2b`, and `sha3_512` produce 128-hex-character digests (64-byte
@@ -33,6 +36,36 @@ digests); `sha3_256` produces a 64-hex-character digest like `sha256`.
 `--verify` checks the length and rejects a hash of the wrong size, so
 passing a sha256 hash with `--algo sha512` fails loudly instead of
 reporting a mismatch.
+
+## SHAKE: variable-length digests
+
+`shake_128` and `shake_256` are extendable-output functions — the digest
+length is yours to choose with `--digest-length` (bytes, default `32`,
+allowed `1`–`1024`):
+
+```bash
+python3 hash_checker.py --algo shake_128 file.iso
+# 64 hex chars, like sha256 (the default 32 bytes)
+
+python3 hash_checker.py --algo shake_256 --digest-length 64 file.iso
+# 128 hex chars
+
+python3 hash_checker.py --algo shake_128 --digest-length 16 file.iso
+# 32 hex chars
+```
+
+`--digest-length` only applies to the shake algorithms — giving it with
+any other `--algo` is an error, not something silently ignored. The
+length is part of the digest's identity: `--verify` and `--check` expect
+the same `--digest-length` the digest was made with, and reject a digest
+of any other length, exactly like a wrong-length sha256 hash is rejected
+for `--algo sha512`. `--generate` and `--check` round-trip with shake
+too, as long as both ends use the same length. The `MATCH` line and the
+`--generate` summary name the length (`shake_128-32`, `shake_256-64`),
+so a bare hex string is never ambiguous about how long it is. In HMAC
+mode the shake HMAC is RFC 2104 HMAC over shake read out at the chosen
+length (the key is hashed to that length when it exceeds the block
+size: 168 bytes for shake_128, 136 for shake_256).
 
 Hash a whole directory tree, recursively — one line per file, sorted by
 path (directories passed as symlinks are followed, like symlinked files):
@@ -115,13 +148,16 @@ read character-by-character, so the name's own leading blank is never
 mistaken for part of the separator. Paths in the file
 are resolved relative to the current directory, like GNU `sha256sum
 --check`. `--check` cannot be combined with `--verify`, `--generate`,
-or file arguments — the checksum file is its argument.
+or file arguments — the checksum file is its argument. For the shake
+algorithms, `--check` expects the `--digest-length` the file was
+generated with (default 32 bytes); a line whose digest has any other
+length is reported as improperly formatted.
 
 ## HMAC mode
 
 With `--hmac` the tool computes a keyed HMAC instead of a plain hash,
 using `--algo` (default `sha256`; `sha512`, `blake2b`, `md5`, `sha1`,
-`sha3_256`, and `sha3_512` also work). The key
+`sha3_256`, `sha3_512`, `shake_128`, and `shake_256` also work). The key
 comes from exactly one source:
 
 ```bash
@@ -188,7 +224,10 @@ Exit codes:
   including its escaping: a filename containing a backslash or a
   newline is escaped (`\` becomes `\\`, newline becomes `\n`) and the
   line is prefixed with `\`, so `sha256sum --check` accepts the output
-  for those names too.
+  for those names too. Filenames holding bytes that are not valid
+  UTF-8 round-trip through `--generate` / `--check` byte-for-byte
+  (and are printed byte-for-byte on stdout), so `--generate` no
+  longer fails on them.
 - **Generated checksum files keep normal permissions.** `--generate`
   writes atomically (temp file + rename) and the finished file keeps
   the mode of a file it overwrites, or honours the umask for a new

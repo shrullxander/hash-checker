@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""hash-checker: compute and verify file checksums (sha256 / sha512 / blake2b / md5 / sha1 / sha3_256 / sha3_512).
+"""hash-checker: compute and verify file checksums (sha256 / sha512 / blake2b / md5 / sha1 / sha3_256 / sha3_512 / shake_128 / shake_256).
 
 Stdlib only. Python 3.10+.
 
@@ -12,6 +12,8 @@ Usage:
     python hash_checker.py --algo blake2b FILE
     python hash_checker.py --algo sha3_256 FILE
     python hash_checker.py --algo sha3_512 FILE
+    python hash_checker.py --algo shake_128 FILE
+    python hash_checker.py --algo shake_256 --digest-length 64 FILE
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
@@ -21,6 +23,12 @@ Usage:
     python hash_checker.py --hmac --key SECRET FILE
     python hash_checker.py --hmac --key-file key.txt --algo sha256 FILE
     python hash_checker.py --hmac --key-env MY_KEY FILE
+
+shake_128 / shake_256 are extendable-output functions: their digest
+length is chosen with --digest-length (bytes, default 32, 1-1024).
+--verify and --check expect the same --digest-length the digest was
+made with, so a shake digest of the wrong length is rejected the same
+way a sha256 hash is rejected for --algo sha512.
 
 Directories given on the command line are walked recursively and every
 regular file under them is hashed, one "<hash>  <path>" line per file,
@@ -69,8 +77,36 @@ import stat
 import sys
 import tempfile
 
-SUPPORTED_ALGOS = ("sha256", "sha512", "blake2b", "md5", "sha1", "sha3_256", "sha3_512")
+SUPPORTED_ALGOS = (
+    "sha256",
+    "sha512",
+    "blake2b",
+    "md5",
+    "sha1",
+    "sha3_256",
+    "sha3_512",
+    "shake_128",
+    "shake_256",
+)
+# Extendable-output functions: their digest length is chosen by the
+# caller instead of fixed by the algorithm (hashlib reports a
+# digest_size of 0 for them).
+SHAKE_ALGOS = ("shake_128", "shake_256")
+DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
+MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
+
+
+def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
+    """Hex characters a digest of *algo* has (2 per digest byte).
+
+    Fixed-output algorithms use their hashlib digest_size; the shake
+    algorithms use the chosen --digest-length instead, because
+    hashlib reports their digest_size as 0.
+    """
+    if algo in SHAKE_ALGOS:
+        return digest_length * 2
+    return hashlib.new(algo).digest_size * 2
 
 
 class NotARegularFileError(OSError):
@@ -83,7 +119,44 @@ class NotARegularFileError(OSError):
     """
 
 
-def compute_hash(path: str, algo: str, key: bytes | None = None) -> str:
+def _hmac_shake_hexdigest(
+    path: str, algo: str, key: bytes, digest_length: int
+) -> str:
+    """HMAC over a shake algorithm, as a hex digest of *digest_length* bytes.
+
+    The stdlib hmac module cannot drive shake: it calls digest() with
+    no length, which shake rejects (and shake reports digest_size 0).
+    So this is RFC 2104 HMAC by hand, treating "shake with output
+    length N" as the fixed-output hash function: the key is hashed
+    (to N bytes) when longer than the block size, then padded to the
+    block size, and both the inner and outer hashes are read out at
+    N bytes. shake_128's block size is 168 bytes, shake_256's is 136.
+    """
+    block_size = hashlib.new(algo).block_size
+    hashed_key = key
+    if len(hashed_key) > block_size:
+        hashed_key = hashlib.new(algo, hashed_key).digest(digest_length)
+    padded_key = hashed_key.ljust(block_size, b"\x00")
+    ipad = bytes(b ^ 0x36 for b in padded_key)
+    opad = bytes(b ^ 0x5C for b in padded_key)
+    inner = hashlib.new(algo)
+    inner.update(ipad)
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            inner.update(chunk)
+    outer = hashlib.new(algo)
+    outer.update(opad)
+    outer.update(inner.digest(digest_length))
+    return outer.hexdigest(digest_length)
+
+
+def compute_hash(
+    path: str, algo: str, key: bytes | None = None,
+    digest_length: int = DEFAULT_DIGEST_LENGTH,
+) -> str:
     """Return the hex digest of *path* using *algo*.
 
     Reads the file in chunks so arbitrarily large files work.
@@ -96,10 +169,16 @@ def compute_hash(path: str, algo: str, key: bytes | None = None) -> str:
     When *key* is given, an HMAC is computed instead of a plain hash
     (same algorithm, same digest length). The key is only used in
     memory and never written anywhere by this function.
+
+    shake_128 / shake_256 are extendable-output functions, so their
+    digest is read out at *digest_length* bytes (default 32); the
+    other algorithms ignore *digest_length* and use their fixed size.
     """
     mode = os.stat(path).st_mode  # follows symlinks
     if not stat.S_ISREG(mode):
         raise NotARegularFileError(f"Not a regular file: {path}")
+    if key is not None and algo in SHAKE_ALGOS:
+        return _hmac_shake_hexdigest(path, algo, key, digest_length)
     if key is None:
         digest = hashlib.new(algo)
     else:
@@ -110,6 +189,8 @@ def compute_hash(path: str, algo: str, key: bytes | None = None) -> str:
             if not chunk:
                 break
             digest.update(chunk)
+    if algo in SHAKE_ALGOS:
+        return digest.hexdigest(digest_length)
     return digest.hexdigest()
 
 
@@ -317,7 +398,15 @@ def write_checksum_file(path: str, lines: list[str]) -> None:
     directory = os.path.dirname(os.path.abspath(path)) or "."
     fd, tmp_name = tempfile.mkstemp(prefix=".hash-checker-", dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        # surrogateescape: a filename can hold bytes that are not
+        # valid UTF-8 (e.g. latin-1 bytes on a Unix filesystem).
+        # Writing with strict UTF-8 used to crash here with an
+        # uncaught UnicodeEncodeError traceback; surrogateescape
+        # writes those bytes back unchanged, so the file round-trips
+        # through --check byte-for-byte.
+        with os.fdopen(
+            fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n"
+        ) as fh:
             for line in lines:
                 fh.write(line + "\n")
         os.chmod(tmp_name, _target_mode(path))
@@ -392,7 +481,12 @@ def parse_checksum_line(line: str) -> tuple[str, str] | None:
     return digest.lower(), path
 
 
-def check_checksums(path: str, algo: str, key: bytes | None = None) -> int:
+def check_checksums(
+    path: str,
+    algo: str,
+    key: bytes | None = None,
+    digest_length: int = DEFAULT_DIGEST_LENGTH,
+) -> int:
     """Verify every entry of the checksum file at *path*.
 
     Prints "<path>: OK" / "<path>: FAILED" / "<path>: FAILED open or
@@ -402,21 +496,21 @@ def check_checksums(path: str, algo: str, key: bytes | None = None) -> int:
     formatted, 2 when the checksum file itself cannot be read. An
     empty checksum file checks nothing and returns 0, like GNU
     sha256sum --check. In HMAC mode the expected value is the HMAC hex
-    digest, computed with the same key as --generate wrote.
+    digest, computed with the same key as --generate wrote. For the
+    shake algorithms the expected digest length is --digest-length
+    (default 32 bytes), so a file generated with --digest-length 64
+    must be checked with the same value.
     """
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        # surrogateescape, matching write_checksum_file: filenames in
+        # the file may hold bytes that are not valid UTF-8, and they
+        # must survive the read so the file on disk is found again.
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as fh:
             lines = fh.readlines()
     except OSError as exc:
         print(f"error: --check: cannot read {path}: {exc}", file=sys.stderr)
         return 2
-    except UnicodeDecodeError as exc:
-        print(
-            f"error: --check: {path} is not valid UTF-8 text: {exc}",
-            file=sys.stderr,
-        )
-        return 2
-    expected_len = hashlib.new(algo).digest_size * 2
+    expected_len = expected_hex_length(algo, digest_length)
     ok = failed = missing = bad = 0
     for lineno, raw in enumerate(lines, start=1):
         if not raw.strip():
@@ -435,16 +529,25 @@ def check_checksums(path: str, algo: str, key: bytes | None = None) -> int:
             len(digest) != expected_len
             or not all(c in "0123456789abcdef" for c in digest)
         ):
+            # For shake the "produces" length depends on the chosen
+            # --digest-length, so name it; otherwise the number looks
+            # like a property of the algorithm.
+            produces = (
+                f"{algo} with --digest-length {digest_length} "
+                f"produces {expected_len}"
+                if algo in SHAKE_ALGOS
+                else f"{algo} produces {expected_len}"
+            )
             print(
                 f"hash_checker: {path}:{lineno}: improperly formatted "
-                f"line (digest is {len(digest)} hex chars but {algo} "
-                f"produces {expected_len}) (skipped)",
+                f"line (digest is {len(digest)} hex chars but "
+                f"{produces}) (skipped)",
                 file=sys.stderr,
             )
             bad += 1
             continue
         try:
-            actual = compute_hash(file_path, algo, key)
+            actual = compute_hash(file_path, algo, key, digest_length)
         except OSError:
             print(f"{file_path}: FAILED open or read")
             missing += 1
@@ -479,7 +582,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hash_checker",
         description="Compute and verify file checksums "
-        "(sha256 / sha512 / blake2b / md5 / sha1 / sha3_256 / sha3_512). "
+        "(sha256 / sha512 / blake2b / md5 / sha1 / sha3_256 / sha3_512 / "
+        "shake_128 / shake_256). "
         "Directories are hashed recursively.",
     )
     parser.add_argument(
@@ -497,7 +601,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="hash algorithm (default: sha256). sha512, blake2b and "
         "sha3_512 produce 128-hex-char digests; sha3_256 produces a "
         "64-hex-char digest like sha256; md5/sha1 are offered only "
-        "because publishers still ship those checksums.",
+        "because publishers still ship those checksums. shake_128 and "
+        "shake_256 produce a digest of --digest-length bytes instead "
+        "of a fixed size.",
+    )
+    parser.add_argument(
+        "--digest-length",
+        metavar="BYTES",
+        type=int,
+        default=None,
+        help="digest length in bytes for --algo shake_128 / shake_256 "
+        "(default: 32; allowed 1-1024). Only valid with a shake "
+        "algorithm; --verify and --check expect the same value the "
+        "digest was made with.",
     )
     parser.add_argument(
         "--verify",
@@ -567,6 +683,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    # Filenames can hold bytes that are not valid UTF-8; print them
+    # back byte-for-byte instead of replacing them with U+FFFD, so
+    # piped output stays checkable (e.g. by sha256sum --check).
+    # StringIO (used by the test harness) has no reconfigure, so this
+    # is best-effort.
+    try:
+        sys.stdout.reconfigure(errors="surrogateescape")
+    except (AttributeError, ValueError):
+        pass
+
     try:
         key = load_key(args)
     except KeySourceError as exc:
@@ -581,6 +707,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     label = f"hmac-{args.algo}" if key is not None else args.algo
+
+    # --digest-length only means something for the shake algorithms,
+    # whose output length is chosen, not fixed. Reject it for the
+    # others instead of silently ignoring a flag the user set.
+    if args.digest_length is not None and args.algo not in SHAKE_ALGOS:
+        print(
+            "error: --digest-length only applies to --algo shake_128 / "
+            "shake_256",
+            file=sys.stderr,
+        )
+        return 2
+    digest_length = (
+        args.digest_length
+        if args.digest_length is not None
+        else DEFAULT_DIGEST_LENGTH
+    )
+    if args.algo in SHAKE_ALGOS and not (
+        1 <= digest_length <= MAX_DIGEST_LENGTH
+    ):
+        print(
+            "error: --digest-length must be between 1 and "
+            f"{MAX_DIGEST_LENGTH} bytes, not {digest_length}",
+            file=sys.stderr,
+        )
+        return 2
+    if args.algo in SHAKE_ALGOS:
+        label += f"-{digest_length}"
 
     if args.check is not None:
         if args.verify is not None:
@@ -602,7 +755,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        return check_checksums(args.check, args.algo, key)
+        return check_checksums(args.check, args.algo, key, digest_length)
 
     if args.verify is not None and args.generate is not None:
         print(
@@ -641,7 +794,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        expected_len = hashlib.new(args.algo).digest_size * 2
+        expected_len = expected_hex_length(args.algo, digest_length)
         if len(expected) != expected_len:
             print(
                 f"error: --verify hash is {len(expected)} hex chars but "
@@ -654,7 +807,7 @@ def main(argv: list[str] | None = None) -> int:
         # Verify mode hashes one file directly and never walks.
         path = args.files[0]
         try:
-            digest = compute_hash(path, args.algo, key)
+            digest = compute_hash(path, args.algo, key, digest_length)
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",
@@ -693,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
     lines: list[str] = []
     for path in files:
         try:
-            digest = compute_hash(path, args.algo, key)
+            digest = compute_hash(path, args.algo, key, digest_length)
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",

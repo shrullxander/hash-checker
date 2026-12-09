@@ -4,7 +4,7 @@
 Run:  python3 -m unittest test_hash_checker -v
 
 Covers the plain-hash behaviour (sha256 / sha512 / blake2b / md5 / sha1 /
-sha3_256 / sha3_512),
+sha3_256 / sha3_512 / shake_128 / shake_256),
 the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
 escaping, the duplicate-path dedupe, the --generate checksum-file mode,
@@ -677,6 +677,202 @@ class CheckTest(unittest.TestCase):
         res = run_cli([])
         self.assertEqual(res.code, 2)
         self.assertIn("expected at least one PATH", res.err)
+
+
+class ShakeTest(unittest.TestCase):
+    """shake_128 / shake_256: variable-length digests via --digest-length."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def test_plain_shake_matches_hashlib_default_length(self):
+        path = self.write("a.txt", b"abc")
+        for algo in ("shake_128", "shake_256"):
+            res = run_cli(["--algo", algo, path])
+            self.assertEqual(res.code, 0, algo)
+            digest = hashlib.new(algo, b"abc").hexdigest(32)
+            self.assertEqual(len(digest), 64, algo)  # default 32 bytes
+            self.assertEqual(res.out.split()[0], digest, algo)
+
+    def test_shake_digest_length(self):
+        path = self.write("a.txt", b"abc")
+        for algo in ("shake_128", "shake_256"):
+            for n in (1, 16, 48, 64, 128, 1024):
+                res = run_cli(
+                    ["--algo", algo, "--digest-length", str(n), path]
+                )
+                self.assertEqual(res.code, 0, (algo, n))
+                digest = hashlib.new(algo, b"abc").hexdigest(n)
+                self.assertEqual(len(res.out.split()[0]), 2 * n, (algo, n))
+                self.assertEqual(res.out.split()[0], digest, (algo, n))
+
+    def test_shake_digest_length_validation(self):
+        path = self.write("a.txt", b"abc")
+        for bad in ("0", "-1", "1025"):
+            res = run_cli(["--algo", "shake_128", "--digest-length", bad, path])
+            self.assertEqual(res.code, 2, bad)
+            self.assertIn("--digest-length must be between 1 and 1024",
+                          res.err, bad)
+        # A non-integer length is an argparse usage error.
+        with self.assertRaises(SystemExit):
+            run_cli(["--algo", "shake_128", "--digest-length", "abc", path])
+        # --digest-length with a fixed-size algorithm is an error,
+        # not something silently ignored.
+        res = run_cli(["--algo", "sha256", "--digest-length", "32", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--digest-length only applies to", res.err)
+
+    def test_verify_shake(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.shake_256(b"abc").hexdigest(48)
+        self.assertEqual(
+            run_cli(["--algo", "shake_256", "--digest-length", "48",
+                     "--verify", digest, path]).code, 0
+        )
+        self.assertEqual(
+            run_cli(["--algo", "shake_256", "--digest-length", "48",
+                     "--verify", "0" * 96, path]).code, 1
+        )
+        # The default-length (32-byte) digest is the wrong length
+        # when --digest-length 48 was asked for.
+        res = run_cli(["--algo", "shake_256", "--digest-length", "48",
+                       "--verify", hashlib.shake_256(b"abc").hexdigest(32),
+                       path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("wrong length", res.err)
+
+    def test_check_shake_roundtrip(self):
+        path = self.write("a.txt", b"abc")
+        out = os.path.join(self.dir, "checksums.txt")
+        res = run_cli(["--generate", out, "--algo", "shake_256",
+                       "--digest-length", "48", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("shake_256-48", res.out)
+        res = run_cli(["--check", out, "--algo", "shake_256",
+                       "--digest-length", "48"])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{path}: OK\n")
+        # Checked with the default length, the 48-byte digest is an
+        # improperly formatted line.
+        res = run_cli(["--check", out, "--algo", "shake_256"])
+        self.assertEqual(res.code, 1)
+        self.assertIn("improperly formatted", res.err)
+        self.assertIn("with --digest-length 32", res.err)
+
+    def test_hmac_shake_matches_reference(self):
+        # No published vector exists for HMAC-SHAKE, so the reference
+        # here is RFC 2104 written out by hand with hashlib (not the
+        # tool's own helper): key hashed to the output length when
+        # longer than the block size, padded, ipad/opad, inner then
+        # outer hash read out at the chosen length.
+        def ref_hmac_shake(key: bytes, data: bytes, algo: str, n: int) -> str:
+            block_size = hashlib.new(algo).block_size
+            if len(key) > block_size:
+                key = hashlib.new(algo, key).digest(n)
+            key = key.ljust(block_size, b"\x00")
+            inner = hashlib.new(algo)
+            inner.update(bytes(b ^ 0x36 for b in key))
+            inner.update(data)
+            outer = hashlib.new(algo)
+            outer.update(bytes(b ^ 0x5C for b in key))
+            outer.update(inner.digest(n))
+            return outer.hexdigest(n)
+
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        for algo in ("shake_128", "shake_256"):
+            for key, n in ((b"Jefe", 32), (b"k" * 200, 48)):
+                # The 200-byte key exceeds both block sizes (168 for
+                # shake_128, 136 for shake_256), exercising the
+                # hash-the-key reduction path.
+                res = run_cli(["--hmac", "--algo", algo,
+                               "--digest-length", str(n),
+                               "--key", key.decode(), data])
+                self.assertEqual(res.code, 0, (algo, n))
+                self.assertEqual(
+                    res.out.split()[0],
+                    ref_hmac_shake(key, RFC4231_TC2_DATA, algo, n),
+                    (algo, n),
+                )
+                # And --verify accepts the same digest back.
+                ok = run_cli(["--hmac", "--algo", algo,
+                              "--digest-length", str(n),
+                              "--key", key.decode(),
+                              "--verify", res.out.split()[0], data])
+                self.assertEqual(ok.code, 0, (algo, n))
+                self.assertIn(f"hmac-{algo}-{n}", ok.out, (algo, n))
+
+
+class NonUtf8FilenameTest(unittest.TestCase):
+    """Filenames holding bytes that are not valid UTF-8.
+
+    --generate used to die on these with an uncaught
+    UnicodeEncodeError traceback (exit code 1): write_checksum_file
+    opened the file with strict UTF-8. The checksum file is now
+    written and read back with surrogateescape, so the name
+    round-trips byte-for-byte through --generate / --check, and
+    stdout prints it byte-for-byte too.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_generate_and_check_roundtrip_non_utf8_filename(self):
+        raw_dir = os.fsencode(self.dir)
+        fd = os.open(
+            os.path.join(raw_dir, b"bad\xffname.txt"),
+            os.O_CREAT | os.O_WRONLY,
+        )
+        os.write(fd, b"abc")
+        os.close(fd)
+        path = os.fsdecode(os.path.join(raw_dir, b"bad\xffname.txt"))
+        out = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--generate", out, path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertNotIn("Traceback", res.err)
+        res = run_cli(["--check", out])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(": OK", res.out)
+
+    def test_stdout_prints_non_utf8_filename_byte_for_byte(self):
+        raw_dir = os.fsencode(self.dir)
+        fd = os.open(
+            os.path.join(raw_dir, b"bad\xffname.txt"),
+            os.O_CREAT | os.O_WRONLY,
+        )
+        os.write(fd, b"abc")
+        os.close(fd)
+        proc = subprocess.run(
+            [os.fsencode(sys.executable),
+             os.fsencode(hash_checker.__file__),
+             b"bad\xffname.txt"],
+            capture_output=True,
+            cwd=raw_dir,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # The raw 0xff byte is in the output, not the U+FFFD
+        # replacement character (EF BF BD) a lossy print would give.
+        self.assertIn(b"\xff", proc.stdout)
+        self.assertNotIn(b"\xef\xbf\xbd", proc.stdout)
+        self.assertTrue(
+            proc.stdout.startswith(
+                hashlib.sha256(b"abc").hexdigest().encode() + b"  "
+            )
+        )
 
 
 if __name__ == "__main__":
