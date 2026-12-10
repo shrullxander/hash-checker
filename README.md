@@ -99,6 +99,33 @@ python3 hash_checker.py --verify 0000... file.iso; echo $?
 # 1
 ```
 
+Verify one file against several published hashes at once with
+`--verify-all` — one `ALGO:<hex>` pair per algorithm, repeatable.
+Each pair is length-checked for its own algorithm (shake pairs use
+`--digest-length`), one `<algo>: MATCH` / `<algo>: MISMATCH` line is
+printed per algorithm, and the exit code is `0` only when every
+algorithm matches, `1` when any mismatches. It works in HMAC mode
+too, where each expected value is that algorithm's HMAC hex digest:
+
+```bash
+python3 hash_checker.py --verify-all sha256:<hex> --verify-all md5:<hex> --verify-all sha1:<hex> file.iso
+# sha256: MATCH
+# md5: MATCH
+# sha1: MISMATCH
+#   expected: ...
+#   actual:   ...
+
+python3 hash_checker.py --verify-all sha256:<hex> \
+  --verify-all sha512:<hex> file.iso
+python3 hash_checker.py --hmac --key mysecret \
+  --verify-all sha256:<hex> --verify-all sha512:<hex> file.iso
+# hmac-sha256: MATCH
+# hmac-sha512: MATCH
+```
+
+`--verify-all` takes exactly one file (never a directory) and cannot
+be combined with `--verify`, `--generate`, `--check`, or `--exclude`.
+
 Output format for plain hashing is `sha256sum`-compatible
 (`<hex digest>  <path>`), so results can be compared directly:
 
@@ -220,8 +247,8 @@ Exit codes:
 
 | Code | Meaning |
 | ---- | ------- |
-| `0`  | success, or hash **MATCH** in `--verify` mode, or all checksums **OK** in `--check` mode |
-| `1`  | hash **MISMATCH** in `--verify` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode |
+| `0`  | success, or hash **MATCH** in `--verify` mode, or every algorithm **MATCH** in `--verify-all` mode, or all checksums **OK** in `--check` mode |
+| `1`  | hash **MISMATCH** in `--verify` mode, or any algorithm **MISMATCH** in `--verify-all` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode |
 | `2`  | usage error, missing/unreadable file, invalid `--verify` value, or a skipped entry while walking a directory |
 
 ## Honest limits

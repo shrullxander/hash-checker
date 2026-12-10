@@ -16,6 +16,7 @@ Usage:
     python hash_checker.py --algo shake_256 --digest-length 64 FILE
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
+    python hash_checker.py --verify-all sha256:<hash> --verify-all md5:<hash> FILE
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
     python hash_checker.py --generate checksums.txt --algo sha512 DIR
     python hash_checker.py --generate checksums.txt --exclude "*.log" DIR
@@ -30,7 +31,10 @@ shake_128 / shake_256 are extendable-output functions: their digest
 length is chosen with --digest-length (bytes, default 32, 1-1024).
 --verify and --check expect the same --digest-length the digest was
 made with, so a shake digest of the wrong length is rejected the same
-way a sha256 hash is rejected for --algo sha512.
+way a sha256 hash is rejected for --algo sha512. --verify-all checks
+one file against several algorithms at once ("ALGO:<hex>" pairs, one
+per algorithm); each pair is length-checked for its own algorithm, and
+the run exits 0 only when every algorithm matches.
 
 Directories given on the command line are walked recursively and every
 regular file under them is hashed, one "<hash>  <path>" line per file,
@@ -74,8 +78,10 @@ selects which digest length a line must have. Paths in the file are
 resolved relative to the current directory, like GNU sha256sum.
 
 Exit codes:
-    0  success / hash MATCH (verify mode) / all checksums OK (--check)
-    1  hash MISMATCH (verify mode) / a checksum FAILED, a listed file
+    0  success / hash MATCH (verify mode) / every algorithm MATCH
+       (--verify-all) / all checksums OK (--check)
+    1  hash MISMATCH (verify mode) / any algorithm MISMATCH
+       (--verify-all) / a checksum FAILED, a listed file
        could not be read, or a line was improperly formatted (--check)
     2  usage error, missing file, unreadable file, or skipped entry
 """
@@ -110,6 +116,8 @@ SHAKE_ALGOS = ("shake_128", "shake_256")
 DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
+
+__version__ = "1.8.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -563,6 +571,28 @@ def check_checksums(
     must be checked with the same value.
     """
     try:
+        # Only a regular file is ever read as a checksum file. Opening
+        # a FIFO here used to block until a writer appeared, and
+        # opening /dev/zero fed bytes forever while readlines() grew
+        # without bound — the same hang the hashed-file checks refuse
+        # outright, but this path never had the guard.
+        mode = os.stat(path).st_mode  # follows symlinks
+        if stat.S_ISDIR(mode):
+            print(
+                f"error: --check: {path}: Is a directory", file=sys.stderr
+            )
+            return 2
+        if not stat.S_ISREG(mode):
+            print(
+                f"error: --check: {path}: Not a regular file "
+                "(FIFO, socket, or device node)",
+                file=sys.stderr,
+            )
+            return 2
+    except OSError as exc:
+        print(f"error: --check: cannot read {path}: {exc}", file=sys.stderr)
+        return 2
+    try:
         # surrogateescape, matching write_checksum_file: filenames in
         # the file may hold bytes that are not valid UTF-8, and they
         # must survive the read so the file on disk is found again.
@@ -639,6 +669,94 @@ def check_checksums(
     return 1 if (failed or missing or bad) else 0
 
 
+def parse_verify_all_spec(
+    spec: str, digest_length: int = DEFAULT_DIGEST_LENGTH
+) -> tuple[str, str]:
+    """Parse one --verify-all item ("ALGO:<hex>") into (algo, hex digest).
+
+    Raises ValueError with a user-facing message on any problem: no
+    colon, an unknown algorithm, a non-hex or odd-length hash, or a
+    hash of the wrong length for its algorithm (for the shake
+    algorithms the length is the chosen --digest-length).
+    """
+    if ":" not in spec:
+        raise ValueError(
+            f"--verify-all {spec!r} is not ALGO:HASH "
+            "(expected e.g. sha256:<hex>)"
+        )
+    algo, _, expected = spec.partition(":")
+    algo = algo.strip().lower()
+    expected = expected.strip().lower()
+    if algo not in SUPPORTED_ALGOS:
+        raise ValueError(
+            f"--verify-all {spec!r}: unknown algorithm {algo!r} "
+            f"(supported: {', '.join(SUPPORTED_ALGOS)})"
+        )
+    if not expected:
+        raise ValueError(f"--verify-all {spec!r}: the hash is empty")
+    if not all(c in "0123456789abcdef" for c in expected):
+        raise ValueError(
+            f"--verify-all {spec!r}: the hash is not valid hex"
+        )
+    if len(expected) % 2 != 0:
+        raise ValueError(
+            f"--verify-all {spec!r}: the hash has odd length "
+            f"({len(expected)} hex chars); a hex hash always has an "
+            "even length"
+        )
+    expected_len = expected_hex_length(algo, digest_length)
+    if len(expected) != expected_len:
+        raise ValueError(
+            f"--verify-all {spec!r}: the hash is {len(expected)} hex "
+            f"chars but {algo} produces {expected_len}; wrong length "
+            "(wrong algorithm?)"
+        )
+    return algo, expected
+
+
+def verify_all(
+    path: str,
+    specs: list[tuple[str, str]],
+    key: bytes | None = None,
+    digest_length: int = DEFAULT_DIGEST_LENGTH,
+) -> int:
+    """Verify *path* against several (algo, expected) pairs at once.
+
+    Prints "<label>: MATCH" / "<label>: MISMATCH" per algorithm (with
+    the expected/actual digests on a mismatch, like --verify) and
+    returns 0 only when every algorithm matches, 1 when any
+    mismatches, 2 when the file cannot be read. All digests are
+    computed before anything is printed, so a read failure reports
+    cleanly instead of printing partial results. In HMAC mode the
+    expected value per algorithm is its HMAC hex digest.
+    """
+    try:
+        computed = [
+            (algo, expected, compute_hash(path, algo, key, digest_length))
+            for algo, expected in specs
+        ]
+    except OSError as exc:
+        print(
+            f"hash_checker: {path}: {describe_error(path, exc)}",
+            file=sys.stderr,
+        )
+        return 2
+    all_match = True
+    for algo, expected, digest in computed:
+        label = f"hmac-{algo}" if key is not None else algo
+        if algo in SHAKE_ALGOS:
+            label += f"-{digest_length}"
+        # Constant-time comparison, same habit as --verify.
+        if hmac.compare_digest(digest, expected):
+            print(f"{label}: MATCH")
+        else:
+            print(f"{label}: MISMATCH")
+            print(f"  expected: {expected}")
+            print(f"  actual:   {digest}")
+            all_match = False
+    return 0 if all_match else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hash_checker",
@@ -684,6 +802,26 @@ def build_parser() -> argparse.ArgumentParser:
         "just printing the digest. Prints MATCH or MISMATCH and exits 0/1. "
         "Only valid with exactly one FILE (not a directory). In HMAC mode "
         "the expected value is the HMAC hex digest.",
+    )
+    parser.add_argument(
+        "--verify-all",
+        metavar="ALGO:HASH",
+        action="append",
+        default=None,
+        help="verify the file against several hashes at once: one "
+        "ALGO:HASH pair per use (e.g. --verify-all sha256:<hex> "
+        "--verify-all md5:<hex>), repeatable. Prints '<algo>: MATCH' / "
+        "'<algo>: MISMATCH' per algorithm and exits 0 only when every "
+        "algorithm matches, 1 when any mismatches. Only valid with "
+        "exactly one FILE (not a directory). In HMAC mode each "
+        "expected value is that algorithm's HMAC hex digest; shake "
+        "pairs use --digest-length.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="print the version and exit.",
     )
     parser.add_argument(
         "--generate",
@@ -822,6 +960,12 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.verify_all is not None:
+            print(
+                "error: --check and --verify-all cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
         if args.generate is not None:
             print(
                 "error: --check and --generate cannot be combined",
@@ -840,6 +984,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify is not None and args.generate is not None:
         print(
             "error: --verify and --generate cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify is not None and args.verify_all is not None:
+        print(
+            "error: --verify and --verify-all cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify_all is not None and args.generate is not None:
+        print(
+            "error: --verify-all and --generate cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify_all is not None and args.exclude:
+        print(
+            "error: --exclude cannot be combined with --verify-all "
+            "(--verify-all hashes exactly one named file)",
             file=sys.stderr,
         )
         return 2
@@ -913,6 +1079,33 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  expected: {expected}")
         print(f"  actual:   {digest}")
         return 1
+
+    if args.verify_all is not None:
+        if len(args.files) != 1:
+            print(
+                "error: --verify-all requires exactly one FILE",
+                file=sys.stderr,
+            )
+            return 2
+        if os.path.isdir(args.files[0]):
+            print(
+                "error: --verify-all requires a single FILE, not a "
+                "directory",
+                file=sys.stderr,
+            )
+            return 2
+        # --verify-all is a repeatable single-value option, so it
+        # already arrives as a flat list in argument order.
+        raw_specs = list(args.verify_all)
+        try:
+            specs = [
+                parse_verify_all_spec(item, digest_length)
+                for item in raw_specs
+            ]
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        return verify_all(args.files[0], specs, key, digest_length)
 
     if not args.files:
         print("error: expected at least one PATH to hash", file=sys.stderr)

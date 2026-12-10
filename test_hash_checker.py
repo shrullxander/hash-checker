@@ -9,7 +9,8 @@ the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
 escaping (including carriage returns), the --exclude glob, the
 duplicate-path dedupe, the --generate checksum-file mode,
-the --check checksum-file mode, and the non-regular-file refusals.
+the --check checksum-file mode, --verify-all (one file against several
+algorithms at once), and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -982,6 +983,221 @@ class ExcludeTest(unittest.TestCase):
         res = run_cli(["--verify", digest, "--exclude", "*.log", a])
         self.assertEqual(res.code, 2)
         self.assertIn("--exclude cannot be combined with --verify", res.err)
+
+
+class VerifyAllTest(unittest.TestCase):
+    """--verify-all: one file against several algorithms at once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def digests(self, data: bytes) -> dict[str, str]:
+        return {
+            algo: hashlib.new(algo, data).hexdigest()
+            for algo in ("sha256", "md5", "sha1", "sha512", "blake2b")
+        }
+
+    def test_all_match(self):
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        res = run_cli(["--verify-all", f"sha256:{d['sha256']}",
+                       "--verify-all", f"md5:{d['md5']}",
+                       "--verify-all", f"sha1:{d['sha1']}", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(
+            res.out,
+            "sha256: MATCH\nmd5: MATCH\nsha1: MATCH\n",
+        )
+
+    def test_one_mismatch_fails_the_run(self):
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        res = run_cli(["--verify-all", f"sha256:{d['sha256']}",
+                       "--verify-all", f"md5:{'0' * 32}", path])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(
+            res.out,
+            "sha256: MATCH\n"
+            "md5: MISMATCH\n"
+            f"  expected: {'0' * 32}\n"
+            f"  actual:   {d['md5']}\n",
+        )
+
+    def test_flag_is_repeatable(self):
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        res = run_cli(["--verify-all", f"sha256:{d['sha256']}",
+                       "--verify-all", f"sha512:{d['sha512']}", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "sha256: MATCH\nsha512: MATCH\n")
+
+    def test_algorithm_names_are_case_insensitive(self):
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        res = run_cli(["--verify-all", f"SHA256:{d['sha256'].upper()}", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "sha256: MATCH\n")
+
+    def test_bad_specs_are_usage_errors(self):
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        bad = [
+            # No colon at all.
+            d["sha256"],
+            # Unknown algorithm.
+            f"sha999:{d['sha256']}",
+            # Empty hash.
+            "sha256:",
+            # Not hex.
+            f"sha256:{'z' * 64}",
+            # Odd length.
+            f"sha256:{'0' * 63}",
+            # Wrong length for the algorithm (md5 is 32 hex chars).
+            f"md5:{d['sha256']}",
+        ]
+        for spec in bad:
+            res = run_cli(["--verify-all", spec, path])
+            self.assertEqual(res.code, 2, spec)
+            self.assertIn("--verify-all", res.err, spec)
+            self.assertEqual(res.out, "", spec)
+
+    def test_requires_exactly_one_file(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"def")
+        d = self.digests(b"abc")
+        spec = f"sha256:{d['sha256']}"
+        res = run_cli(["--verify-all", spec])
+        self.assertEqual(res.code, 2)
+        self.assertIn("exactly one FILE", res.err)
+        res = run_cli(["--verify-all", spec, a, b])
+        self.assertEqual(res.code, 2)
+        self.assertIn("exactly one FILE", res.err)
+        res = run_cli(["--verify-all", spec, self.dir])
+        self.assertEqual(res.code, 2)
+        self.assertIn("not a directory", res.err)
+
+    def test_rejected_combinations(self):
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        spec = f"sha256:{d['sha256']}"
+        out = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--verify-all", spec, "--verify", d["sha256"], path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        res = run_cli(["--verify-all", spec, "--generate", out, path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        res = run_cli(["--verify-all", spec, "--exclude", "*.log", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined with --verify-all", res.err)
+        res = run_cli(["--check", "sums.txt", "--verify-all", spec])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+
+    def test_missing_file_is_error_not_partial_output(self):
+        # A read failure reports cleanly on stderr with no MATCH /
+        # MISMATCH lines printed first.
+        d = self.digests(b"abc")
+        res = run_cli(["--verify-all", f"sha256:{d['sha256']}",
+                       "--verify-all", f"md5:{d['md5']}",
+                       os.path.join(self.dir, "nope.txt")])
+        self.assertEqual(res.code, 2)
+        self.assertEqual(res.out, "")
+        self.assertIn("No such file", res.err)
+
+    def test_hmac_mode(self):
+        data = self.write("data.bin", RFC4231_TC2_DATA)
+        sha256 = hmac.new(
+            b"Jefe", RFC4231_TC2_DATA, "sha256").hexdigest()
+        sha1 = hmac.new(b"Jefe", RFC4231_TC2_DATA, "sha1").hexdigest()
+        res = run_cli(["--hmac", "--key", "Jefe", "--verify-all",
+                       f"sha256:{sha256}", "--verify-all", f"sha1:{sha1}",
+                       data])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "hmac-sha256: MATCH\nhmac-sha1: MATCH\n")
+        # The wrong key must fail, not match.
+        res = run_cli(["--hmac", "--key", "wrong", "--verify-all",
+                       f"sha256:{sha256}", data])
+        self.assertEqual(res.code, 1)
+        self.assertIn("hmac-sha256: MISMATCH", res.out)
+
+    def test_shake_pairs_use_digest_length(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.shake_256(b"abc").hexdigest(48)
+        res = run_cli(["--algo", "shake_256", "--digest-length", "48",
+                       "--verify-all", f"shake_256:{digest}", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "shake_256-48: MATCH\n")
+        # The default-length digest is the wrong length at 48 bytes.
+        res = run_cli(["--algo", "shake_256", "--digest-length", "48",
+                       "--verify-all",
+                       f"shake_256:{hashlib.shake_256(b'abc').hexdigest(32)}",
+                       path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("wrong length", res.err)
+
+
+class CheckNonRegularFileTest(unittest.TestCase):
+    """--check must refuse non-regular files instead of hanging.
+
+    REGRESSION: --check used to open its argument with no regularity
+    check, so --check /dev/zero read forever (readlines() growing
+    without bound) and --check on a FIFO blocked until a writer
+    appeared — the same hang the hashed-file checks refuse outright.
+    """
+
+    def test_check_dev_zero_is_refused_fast(self):
+        proc = subprocess.run(
+            [sys.executable, hash_checker.__file__, "--check", "/dev/zero"],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(b"Not a regular file", proc.stderr)
+
+    def test_check_fifo_is_refused_fast(self):
+        fifo = os.path.join(
+            tempfile.mkdtemp(), "pipe")
+        os.mkfifo(fifo)
+        try:
+            proc = subprocess.run(
+                [sys.executable, hash_checker.__file__, "--check", fifo],
+                capture_output=True, timeout=10,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn(b"Not a regular file", proc.stderr)
+        finally:
+            os.unlink(fifo)
+            os.rmdir(os.path.dirname(fifo))
+
+    def test_check_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            res = run_cli(["--check", tmp])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Is a directory", res.err)
+
+
+class VersionTest(unittest.TestCase):
+    def test_version_flag(self):
+        proc = subprocess.run(
+            [sys.executable, hash_checker.__file__, "--version"],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.decode().strip(),
+            f"hash_checker {hash_checker.__version__}",
+        )
 
 
 if __name__ == "__main__":
