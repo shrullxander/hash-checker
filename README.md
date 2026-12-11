@@ -4,6 +4,7 @@ A tiny, dependency-free CLI to compute and verify file checksums
 (`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`,
 `shake_128`, `shake_256`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
+Current version: v1.9.0.
 
 ## Install
 
@@ -126,6 +127,33 @@ python3 hash_checker.py --hmac --key mysecret \
 `--verify-all` takes exactly one file (never a directory) and cannot
 be combined with `--verify`, `--generate`, `--check`, or `--exclude`.
 
+Compare two files by hash with `--compare` — both files are hashed
+with `--algo` (and the same key in HMAC mode) and the digests are
+compared, so the files are never both loaded into memory and files of
+any size work. Exit code `0` when the digests match, `1` when they
+differ, `2` when a file cannot be read:
+
+```bash
+python3 hash_checker.py --compare backup.iso original.iso
+# IDENTICAL: backup.iso original.iso (sha256)
+#   ab12...
+
+python3 hash_checker.py --compare a.txt b.txt; echo $?
+# DIFFERENT: a.txt b.txt (sha256)
+#   a.txt: ab12...
+#   b.txt: cd34...
+# 1
+
+python3 hash_checker.py --compare --algo sha512 a.iso b.iso
+python3 hash_checker.py --compare --hmac --key mysecret a.bin b.bin
+python3 hash_checker.py --compare --algo shake_256 --digest-length 48 a.bin b.bin
+```
+
+The same file given twice (by any spelling) is hashed once and
+reported `IDENTICAL`. `--compare` takes exactly two `PATH` files (never
+directories) and cannot be combined with `--verify`, `--verify-all`,
+`--generate`, `--check`, or `--exclude`.
+
 Output format for plain hashing is `sha256sum`-compatible
 (`<hex digest>  <path>`), so results can be compared directly:
 
@@ -247,8 +275,8 @@ Exit codes:
 
 | Code | Meaning |
 | ---- | ------- |
-| `0`  | success, or hash **MATCH** in `--verify` mode, or every algorithm **MATCH** in `--verify-all` mode, or all checksums **OK** in `--check` mode |
-| `1`  | hash **MISMATCH** in `--verify` mode, or any algorithm **MISMATCH** in `--verify-all` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode |
+| `0`  | success, or hash **MATCH** in `--verify` mode, or every algorithm **MATCH** in `--verify-all` mode, or all checksums **OK** in `--check` mode, or files **IDENTICAL** in `--compare` mode |
+| `1`  | hash **MISMATCH** in `--verify` mode, or any algorithm **MISMATCH** in `--verify-all` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode, or files **DIFFERENT** in `--compare` mode |
 | `2`  | usage error, missing/unreadable file, invalid `--verify` value, or a skipped entry while walking a directory |
 
 ## Honest limits
@@ -277,6 +305,11 @@ Exit codes:
   writes atomically (temp file + rename) and the finished file keeps
   the mode of a file it overwrites, or honours the umask for a new
   file — it is not left owner-only (0600).
+- **`--compare` compares digests, not bytes.** Two files are
+  `IDENTICAL` when their digests match — the same guarantee a matching
+  `--verify` hash gives, and with the same caveat: a matching digest
+  proves the files are unchanged relative to each other, not that
+  either one is safe.
 - **Directories are walked recursively.** A directory argument hashes
   every regular file under it, sorted by path. Symlinked directories
   *inside* the tree are not followed (to avoid loops), and non-regular

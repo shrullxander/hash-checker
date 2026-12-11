@@ -10,7 +10,8 @@ vectors, not against this tool's own output), the GNU-style filename
 escaping (including carriage returns), the --exclude glob, the
 duplicate-path dedupe, the --generate checksum-file mode,
 the --check checksum-file mode, --verify-all (one file against several
-algorithms at once), and the non-regular-file refusals.
+algorithms at once), --compare (two files by hash), and the
+non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -1146,6 +1147,157 @@ class VerifyAllTest(unittest.TestCase):
                        path])
         self.assertEqual(res.code, 2)
         self.assertIn("wrong length", res.err)
+
+    def test_digest_length_applies_to_shake_pair_without_algo(self):
+        # REGRESSION: --digest-length used to be gated on --algo,
+        # which is meaningless in --verify-all mode (each pair names
+        # its own algorithm), so a shake pair with --digest-length 48
+        # and no --algo failed with "--digest-length only applies to
+        # --algo shake_128 / shake_256" — even though the pair itself
+        # was shake. The length now applies to the shake pair.
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.shake_256(b"abc").hexdigest(48)
+        res = run_cli(["--verify-all", f"shake_256:{digest}",
+                       "--digest-length", "48", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "shake_256-48: MATCH\n")
+
+    def test_digest_length_rejected_without_shake_pair(self):
+        # --digest-length in --verify-all mode is only meaningful
+        # when at least one pair is a shake algorithm; with no shake
+        # pair it is a usage error, not something silently ignored.
+        path = self.write("a.txt", b"abc")
+        d = self.digests(b"abc")
+        res = run_cli(["--verify-all", f"sha256:{d['sha256']}",
+                       "--digest-length", "48", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--digest-length only applies to", res.err)
+        self.assertEqual(res.out, "")
+
+    def test_digest_length_range_checked_in_verify_all_mode(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.shake_256(b"abc").hexdigest(48)
+        res = run_cli(["--verify-all", f"shake_256:{digest}",
+                       "--digest-length", "0", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--digest-length must be between 1 and 1024",
+                      res.err)
+
+
+class CompareTest(unittest.TestCase):
+    """--compare: two files by hash, IDENTICAL or DIFFERENT."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def test_identical_files(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"abc")
+        res = run_cli(["--compare", a, b])
+        self.assertEqual(res.code, 0, res.err)
+        digest = hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(
+            res.out, f"IDENTICAL: {a} {b} (sha256)\n  {digest}\n"
+        )
+
+    def test_different_files(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"abd")
+        res = run_cli(["--compare", a, b])
+        self.assertEqual(res.code, 1, res.err)
+        self.assertEqual(
+            res.out,
+            f"DIFFERENT: {a} {b} (sha256)\n"
+            f"  {a}: {hashlib.sha256(b'abc').hexdigest()}\n"
+            f"  {b}: {hashlib.sha256(b'abd').hexdigest()}\n",
+        )
+
+    def test_same_file_twice_is_identical(self):
+        a = self.write("a.txt", b"abc")
+        res = run_cli(["--compare", a, a])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("IDENTICAL", res.out)
+        # The same file by two spellings is the same file too.
+        res = run_cli(["--compare", a,
+                       os.path.join(self.dir, "sub", "..", "a.txt")])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("IDENTICAL", res.out)
+
+    def test_algo_and_hmac(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"abc")
+        res = run_cli(["--compare", "--algo", "md5", a, b])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("(md5)", res.out)
+        self.assertIn(hashlib.md5(b"abc").hexdigest(), res.out)
+        # HMAC mode compares HMAC digests; the label says so.
+        res = run_cli(["--compare", "--hmac", "--key", "Jefe", a, b])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("(hmac-sha256)", res.out)
+        self.assertIn(
+            hmac.new(b"Jefe", b"abc", "sha256").hexdigest(), res.out
+        )
+
+    def test_shake_compare_uses_digest_length(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"abc")
+        res = run_cli(["--compare", "--algo", "shake_256",
+                       "--digest-length", "48", a, b])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("(shake_256-48)", res.out)
+        self.assertIn(hashlib.shake_256(b"abc").hexdigest(48), res.out)
+
+    def test_missing_file_and_directory(self):
+        a = self.write("a.txt", b"abc")
+        res = run_cli(["--compare", a, os.path.join(self.dir, "nope.txt")])
+        self.assertEqual(res.code, 2)
+        self.assertIn("No such file", res.err)
+        self.assertNotIn("IDENTICAL", res.out)
+        self.assertNotIn("DIFFERENT", res.out)
+        res = run_cli(["--compare", a, self.dir])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Is a directory", res.err)
+
+    def test_rejected_combinations(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        out = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--compare", a, b, "--verify", digest])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        res = run_cli(["--compare", a, b, "--verify-all",
+                       f"sha256:{digest}"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        res = run_cli(["--compare", a, b, "--generate", out])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        res = run_cli(["--compare", a, b, "--exclude", "*.log"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined with --compare", res.err)
+        res = run_cli(["--check", "sums.txt", "--compare", a, b])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot be combined", res.err)
+        # Three PATH arguments is not two files to compare, and one
+        # PATH is not two either.
+        res = run_cli(["--compare", a, b, a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("requires exactly two PATH files", res.err)
+        res = run_cli(["--compare", a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("requires exactly two PATH files", res.err)
 
 
 class CheckNonRegularFileTest(unittest.TestCase):

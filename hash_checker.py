@@ -17,6 +17,9 @@ Usage:
     python hash_checker.py --verify <hash> FILE
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --verify-all sha256:<hash> --verify-all md5:<hash> FILE
+    python hash_checker.py --compare FILE1 FILE2
+    python hash_checker.py --compare --algo sha512 FILE1 FILE2
+    python hash_checker.py --compare --hmac --key SECRET FILE1 FILE2
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
     python hash_checker.py --generate checksums.txt --algo sha512 DIR
     python hash_checker.py --generate checksums.txt --exclude "*.log" DIR
@@ -34,7 +37,15 @@ made with, so a shake digest of the wrong length is rejected the same
 way a sha256 hash is rejected for --algo sha512. --verify-all checks
 one file against several algorithms at once ("ALGO:<hex>" pairs, one
 per algorithm); each pair is length-checked for its own algorithm, and
-the run exits 0 only when every algorithm matches.
+the run exits 0 only when every algorithm matches. --digest-length
+applies to a shake pair even when --algo is left at its default: the
+pairs name their own algorithms, so --algo does not gate it there.
+
+--compare hashes two files with the same algorithm (and the same key
+in HMAC mode) and reports IDENTICAL or DIFFERENT with the digests;
+it exits 0 when the digests match, 1 when they differ, 2 when a file
+cannot be read. Comparing digests instead of bytes means the files
+are never both loaded into memory, so it works on files of any size.
 
 Directories given on the command line are walked recursively and every
 regular file under them is hashed, one "<hash>  <path>" line per file,
@@ -79,10 +90,12 @@ resolved relative to the current directory, like GNU sha256sum.
 
 Exit codes:
     0  success / hash MATCH (verify mode) / every algorithm MATCH
-       (--verify-all) / all checksums OK (--check)
+       (--verify-all) / all checksums OK (--check) / files
+       IDENTICAL (--compare)
     1  hash MISMATCH (verify mode) / any algorithm MISMATCH
        (--verify-all) / a checksum FAILED, a listed file
        could not be read, or a line was improperly formatted (--check)
+       / files DIFFERENT (--compare)
     2  usage error, missing file, unreadable file, or skipped entry
 """
 
@@ -117,7 +130,7 @@ DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -757,6 +770,66 @@ def verify_all(
     return 0 if all_match else 1
 
 
+def compare_files(
+    path1: str,
+    path2: str,
+    algo: str,
+    key: bytes | None = None,
+    digest_length: int = DEFAULT_DIGEST_LENGTH,
+) -> int:
+    """Compare two files by hash and report IDENTICAL or DIFFERENT.
+
+    Both files are hashed with the same algorithm (and the same key
+    in HMAC mode) and the digests are compared, so the files are
+    never both loaded into memory and files of any size work. Prints
+    "IDENTICAL: <p1> <p2> (<label>)" plus the shared digest, or
+    "DIFFERENT: <p1> <p2> (<label>)" plus each file's digest, and
+    returns 0 when the digests match, 1 when they differ, 2 when a
+    file cannot be read. The same file given twice (by any spelling)
+    is hashed once and reported IDENTICAL.
+    """
+    label = f"hmac-{algo}" if key is not None else algo
+    if algo in SHAKE_ALGOS:
+        label += f"-{digest_length}"
+    for path in (path1, path2):
+        if os.path.isdir(path):
+            print(f"hash_checker: {path}: Is a directory", file=sys.stderr)
+            return 2
+    if os.path.realpath(path1) == os.path.realpath(path2):
+        try:
+            digest = compute_hash(path1, algo, key, digest_length)
+        except OSError as exc:
+            print(
+                f"hash_checker: {path1}: {describe_error(path1, exc)}",
+                file=sys.stderr,
+            )
+            return 2
+        print(f"IDENTICAL: {path1} {path2} ({label})")
+        print(f"  {digest}")
+        return 0
+    digests: list[str] = []
+    for path in (path1, path2):
+        try:
+            digests.append(compute_hash(path, algo, key, digest_length))
+        except OSError as exc:
+            print(
+                f"hash_checker: {path}: {describe_error(path, exc)}",
+                file=sys.stderr,
+            )
+            return 2
+    digest1, digest2 = digests
+    # Constant-time comparison, same habit as --verify: the digests
+    # are not secrets here, but compare_digest costs nothing.
+    if hmac.compare_digest(digest1, digest2):
+        print(f"IDENTICAL: {path1} {path2} ({label})")
+        print(f"  {digest1}")
+        return 0
+    print(f"DIFFERENT: {path1} {path2} ({label})")
+    print(f"  {path1}: {digest1}")
+    print(f"  {path2}: {digest2}")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hash_checker",
@@ -816,6 +889,16 @@ def build_parser() -> argparse.ArgumentParser:
         "exactly one FILE (not a directory). In HMAC mode each "
         "expected value is that algorithm's HMAC hex digest; shake "
         "pairs use --digest-length.",
+    )
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="compare the two PATH files by hash: hash both with --algo "
+        "(and the same key in HMAC mode) and print IDENTICAL or "
+        "DIFFERENT with the digests. Exits 0 when the digests match, "
+        "1 when they differ. Only valid with exactly two PATH files "
+        "(not directories); cannot be combined with --verify, "
+        "--verify-all, --generate, --check, or --exclude.",
     )
     parser.add_argument(
         "--version",
@@ -920,28 +1003,34 @@ def main(argv: list[str] | None = None) -> int:
 
     # --digest-length only means something for the shake algorithms,
     # whose output length is chosen, not fixed. Reject it for the
-    # others instead of silently ignoring a flag the user set.
-    if args.digest_length is not None and args.algo not in SHAKE_ALGOS:
-        print(
-            "error: --digest-length only applies to --algo shake_128 / "
-            "shake_256",
-            file=sys.stderr,
-        )
-        return 2
+    # others instead of silently ignoring a flag the user set — except
+    # in --verify-all mode, where --algo is meaningless (each pair
+    # names its own algorithm) and a shake pair is what makes the
+    # length meaningful. That case used to be rejected here too, so
+    # "--verify-all shake_256:<hex> --digest-length 48" failed with
+    # no --algo given, even though the pair itself was shake; the
+    # shake check for that mode happens in the --verify-all branch,
+    # after the pairs are known.
+    if args.digest_length is not None:
+        if args.verify_all is None and args.algo not in SHAKE_ALGOS:
+            print(
+                "error: --digest-length only applies to --algo shake_128 / "
+                "shake_256",
+                file=sys.stderr,
+            )
+            return 2
+        if not (1 <= args.digest_length <= MAX_DIGEST_LENGTH):
+            print(
+                "error: --digest-length must be between 1 and "
+                f"{MAX_DIGEST_LENGTH} bytes, not {args.digest_length}",
+                file=sys.stderr,
+            )
+            return 2
     digest_length = (
         args.digest_length
         if args.digest_length is not None
         else DEFAULT_DIGEST_LENGTH
     )
-    if args.algo in SHAKE_ALGOS and not (
-        1 <= digest_length <= MAX_DIGEST_LENGTH
-    ):
-        print(
-            "error: --digest-length must be between 1 and "
-            f"{MAX_DIGEST_LENGTH} bytes, not {digest_length}",
-            file=sys.stderr,
-        )
-        return 2
     if args.algo in SHAKE_ALGOS:
         label += f"-{digest_length}"
 
@@ -972,6 +1061,12 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.compare:
+            print(
+                "error: --check and --compare cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
         if args.files:
             print(
                 "error: --check takes no PATH arguments — the checksum "
@@ -980,6 +1075,37 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         return check_checksums(args.check, args.algo, key, digest_length)
+
+    if args.compare:
+        # --compare is a flag and its two files are the PATH
+        # arguments, so these combinations are rejected up front,
+        # before the --verify / --verify-all branches (which would
+        # otherwise report a misleading "exactly one FILE" error).
+        if args.verify is not None:
+            print(
+                "error: --compare and --verify cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
+        if args.verify_all is not None:
+            print(
+                "error: --compare and --verify-all cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
+        if args.generate is not None:
+            print(
+                "error: --compare and --generate cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
+        if args.exclude:
+            print(
+                "error: --exclude cannot be combined with --compare "
+                "(--compare hashes exactly two named files)",
+                file=sys.stderr,
+            )
+            return 2
 
     if args.verify is not None and args.generate is not None:
         print(
@@ -1097,6 +1223,23 @@ def main(argv: list[str] | None = None) -> int:
         # --verify-all is a repeatable single-value option, so it
         # already arrives as a flat list in argument order.
         raw_specs = list(args.verify_all)
+        if args.digest_length is not None:
+            # --digest-length is only meaningful for a shake pair.
+            # The top-level gate let it through in this mode because
+            # --algo is meaningless here; reject it now when no pair
+            # is a shake algorithm, before parsing (which would
+            # otherwise report it as a wrong-length hash instead).
+            spec_algos = [
+                item.partition(":")[0].strip().lower()
+                for item in raw_specs
+            ]
+            if not any(algo in SHAKE_ALGOS for algo in spec_algos):
+                print(
+                    "error: --digest-length only applies to "
+                    "shake_128 / shake_256 --verify-all pairs",
+                    file=sys.stderr,
+                )
+                return 2
         try:
             specs = [
                 parse_verify_all_spec(item, digest_length)
@@ -1106,6 +1249,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         return verify_all(args.files[0], specs, key, digest_length)
+
+    if args.compare:
+        if len(args.files) != 2:
+            print(
+                "error: --compare requires exactly two PATH files",
+                file=sys.stderr,
+            )
+            return 2
+        return compare_files(
+            args.files[0], args.files[1], args.algo, key, digest_length
+        )
 
     if not args.files:
         print("error: expected at least one PATH to hash", file=sys.stderr)
