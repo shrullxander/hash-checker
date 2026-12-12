@@ -1352,5 +1352,69 @@ class VersionTest(unittest.TestCase):
         )
 
 
+class ProgressTest(HashCheckerTest):
+    def test_progress_bar_on_stderr_stdout_clean(self):
+        path = self.write("big.bin", b"x" * 1000)
+        res = run_cli(["--progress", path])
+        self.assertEqual(res.code, 0)
+        self.assertEqual(
+            res.out,
+            hashlib.sha256(b"x" * 1000).hexdigest() + "  " + path + "\n")
+        self.assertIn("[##############################] 100.0%", res.err)
+        self.assertIn("(1000/1000 bytes)", res.err)
+        self.assertTrue(res.err.endswith("\n"))
+
+    def test_progress_intermediate_updates_and_empty_file(self):
+        path = self.write("big.bin", b"y" * 250)
+        stream = io.StringIO()
+        old = hash_checker.CHUNK_SIZE
+        hash_checker.CHUNK_SIZE = 100
+        try:
+            digest = hash_checker.compute_hash(
+                path, "sha256", progress=True, progress_stream=stream)
+        finally:
+            hash_checker.CHUNK_SIZE = old
+        self.assertEqual(digest, hashlib.sha256(b"y" * 250).hexdigest())
+        out = stream.getvalue()
+        self.assertIn("40.0% (100/250 bytes)", out)
+        self.assertIn("80.0% (200/250 bytes)", out)
+        self.assertIn("100.0% (250/250 bytes)", out)
+        empty = self.write("empty.bin", b"")
+        stream = io.StringIO()
+        hash_checker.compute_hash(empty, "sha256", progress=True,
+                                  progress_stream=stream)
+        self.assertIn("100.0% (0/0 bytes)", stream.getvalue())
+
+    def test_progress_in_verify_and_check_modes(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        res = run_cli(["--progress", "--verify", digest, path])
+        self.assertEqual(res.code, 0)
+        self.assertIn("MATCH", res.out)
+        self.assertIn("100.0%", res.err)
+        sums = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--progress", "--generate", sums, path])
+        self.assertEqual(res.code, 0)
+        self.assertIn("100.0%", res.err)
+        res = run_cli(["--progress", "--check", sums])
+        self.assertEqual(res.code, 0)
+        self.assertIn(": OK", res.out)
+        self.assertIn("100.0%", res.err)
+
+    def test_no_progress_by_default(self):
+        path = self.write("a.txt", b"abc")
+        res = run_cli([path])
+        self.assertEqual(res.err, "")
+
+    def test_empty_exclude_pattern_refused(self):
+        # REGRESSION: --exclude '' matched nothing and was silently
+        # ignored while the user believed files were being skipped.
+        path = self.write("a.txt", b"abc")
+        res = run_cli(["--exclude", "", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--exclude pattern must not be empty", res.err)
+        self.assertEqual(res.out, "")
+
+
 if __name__ == "__main__":
     unittest.main()

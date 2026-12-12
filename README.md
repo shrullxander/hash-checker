@@ -4,7 +4,7 @@ A tiny, dependency-free CLI to compute and verify file checksums
 (`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`,
 `shake_128`, `shake_256`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
-Current version: v1.9.0.
+Current version: v1.10.0.
 
 ## Install
 
@@ -126,6 +126,16 @@ python3 hash_checker.py --hmac --key mysecret \
 
 `--verify-all` takes exactly one file (never a directory) and cannot
 be combined with `--verify`, `--generate`, `--check`, or `--exclude`.
+
+Hashing a large file? `--progress` shows a per-file progress bar on
+stderr while hashing — stdout stays clean, so checksum lines remain
+pipeable. It works in every mode that hashes (plain, `--verify`,
+`--verify-all`, `--compare`, `--generate`, `--check`):
+
+```bash
+python3 hash_checker.py --progress big.iso
+# stderr: big.iso: [###############---------------]  50.0% (536870912/1073741824 bytes)
+```
 
 Compare two files by hash with `--compare` — both files are hashed
 with `--algo` (and the same key in HMAC mode) and the digests are

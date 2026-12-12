@@ -18,6 +18,7 @@ Usage:
     python hash_checker.py --verify <hash> --algo md5 FILE
     python hash_checker.py --verify-all sha256:<hash> --verify-all md5:<hash> FILE
     python hash_checker.py --compare FILE1 FILE2
+    python hash_checker.py --progress big.iso   # progress bar on stderr
     python hash_checker.py --compare --algo sha512 FILE1 FILE2
     python hash_checker.py --compare --hmac --key SECRET FILE1 FILE2
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
@@ -40,6 +41,11 @@ per algorithm); each pair is length-checked for its own algorithm, and
 the run exits 0 only when every algorithm matches. --digest-length
 applies to a shake pair even when --algo is left at its default: the
 pairs name their own algorithms, so --algo does not gate it there.
+
+--progress shows a per-file progress bar on stderr while hashing
+(stdout stays clean, so checksum lines remain pipeable). It works in
+every mode that hashes: plain, --verify, --verify-all, --compare,
+--generate, and --check.
 
 --compare hashes two files with the same algorithm (and the same key
 in HMAC mode) and reports IDENTICAL or DIFFERENT with the digests;
@@ -130,7 +136,7 @@ DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -155,8 +161,24 @@ class NotARegularFileError(OSError):
     """
 
 
+def _report_progress(path: str, done: int, total: int, stream) -> None:
+    """One progress-bar update on *stream* (stderr by default).
+
+    Carriage-return redraws while hashing; the 100% update ends with
+    a newline so the next output starts on a fresh line. An empty
+    file reports 100% immediately.
+    """
+    percent = 100.0 if total <= 0 else min(100.0, done * 100.0 / total)
+    filled = int(percent / 100 * 30)
+    bar = "#" * filled + "-" * (30 - filled)
+    end = "\n" if percent >= 100.0 else ""
+    print(f"\r{path}: [{bar}] {percent:5.1f}% ({done}/{total} bytes)",
+          end=end, file=stream, flush=True)
+
+
 def _hmac_shake_hexdigest(
-    path: str, algo: str, key: bytes, digest_length: int
+    path: str, algo: str, key: bytes, digest_length: int,
+    progress: bool = False, progress_stream=None,
 ) -> str:
     """HMAC over a shake algorithm, as a hex digest of *digest_length* bytes.
 
@@ -177,12 +199,20 @@ def _hmac_shake_hexdigest(
     opad = bytes(b ^ 0x5C for b in padded_key)
     inner = hashlib.new(algo)
     inner.update(ipad)
+    total = os.path.getsize(path) if progress else 0
+    done = 0
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(CHUNK_SIZE)
             if not chunk:
                 break
             inner.update(chunk)
+            if progress:
+                done += len(chunk)
+                _report_progress(path, done, total,
+                                 progress_stream or sys.stderr)
+    if progress and done == 0:
+        _report_progress(path, 0, total, progress_stream or sys.stderr)
     outer = hashlib.new(algo)
     outer.update(opad)
     outer.update(inner.digest(digest_length))
@@ -192,6 +222,7 @@ def _hmac_shake_hexdigest(
 def compute_hash(
     path: str, algo: str, key: bytes | None = None,
     digest_length: int = DEFAULT_DIGEST_LENGTH,
+    progress: bool = False, progress_stream=None,
 ) -> str:
     """Return the hex digest of *path* using *algo*.
 
@@ -214,17 +245,26 @@ def compute_hash(
     if not stat.S_ISREG(mode):
         raise NotARegularFileError(f"Not a regular file: {path}")
     if key is not None and algo in SHAKE_ALGOS:
-        return _hmac_shake_hexdigest(path, algo, key, digest_length)
+        return _hmac_shake_hexdigest(
+            path, algo, key, digest_length, progress, progress_stream)
     if key is None:
         digest = hashlib.new(algo)
     else:
         digest = hmac.new(key, digestmod=algo)
+    total = os.path.getsize(path) if progress else 0
+    done = 0
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(CHUNK_SIZE)
             if not chunk:
                 break
             digest.update(chunk)
+            if progress:
+                done += len(chunk)
+                _report_progress(path, done, total,
+                                 progress_stream or sys.stderr)
+    if progress and done == 0:
+        _report_progress(path, 0, total, progress_stream or sys.stderr)
     if algo in SHAKE_ALGOS:
         return digest.hexdigest(digest_length)
     return digest.hexdigest()
@@ -568,6 +608,7 @@ def check_checksums(
     algo: str,
     key: bytes | None = None,
     digest_length: int = DEFAULT_DIGEST_LENGTH,
+    progress: bool = False,
 ) -> int:
     """Verify every entry of the checksum file at *path*.
 
@@ -651,7 +692,8 @@ def check_checksums(
             bad += 1
             continue
         try:
-            actual = compute_hash(file_path, algo, key, digest_length)
+            actual = compute_hash(file_path, algo, key, digest_length,
+                                  progress=progress)
         except OSError:
             print(f"{file_path}: FAILED open or read")
             missing += 1
@@ -732,6 +774,7 @@ def verify_all(
     specs: list[tuple[str, str]],
     key: bytes | None = None,
     digest_length: int = DEFAULT_DIGEST_LENGTH,
+    progress: bool = False,
 ) -> int:
     """Verify *path* against several (algo, expected) pairs at once.
 
@@ -745,7 +788,8 @@ def verify_all(
     """
     try:
         computed = [
-            (algo, expected, compute_hash(path, algo, key, digest_length))
+            (algo, expected, compute_hash(path, algo, key, digest_length,
+                                         progress=progress))
             for algo, expected in specs
         ]
     except OSError as exc:
@@ -776,6 +820,7 @@ def compare_files(
     algo: str,
     key: bytes | None = None,
     digest_length: int = DEFAULT_DIGEST_LENGTH,
+    progress: bool = False,
 ) -> int:
     """Compare two files by hash and report IDENTICAL or DIFFERENT.
 
@@ -797,7 +842,8 @@ def compare_files(
             return 2
     if os.path.realpath(path1) == os.path.realpath(path2):
         try:
-            digest = compute_hash(path1, algo, key, digest_length)
+            digest = compute_hash(path1, algo, key, digest_length,
+                                  progress=progress)
         except OSError as exc:
             print(
                 f"hash_checker: {path1}: {describe_error(path1, exc)}",
@@ -810,7 +856,8 @@ def compare_files(
     digests: list[str] = []
     for path in (path1, path2):
         try:
-            digests.append(compute_hash(path, algo, key, digest_length))
+            digests.append(compute_hash(path, algo, key, digest_length,
+                                        progress=progress))
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",
@@ -901,6 +948,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-all, --generate, --check, or --exclude.",
     )
     parser.add_argument(
+        "--progress",
+        action="store_true",
+        help="show a per-file progress bar on stderr while hashing "
+        "(stdout stays clean); works in every mode that hashes "
+        "(plain, --verify, --verify-all, --compare, --generate, --check)",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
@@ -986,6 +1040,11 @@ def main(argv: list[str] | None = None) -> int:
     except (AttributeError, ValueError):
         pass
 
+    if args.exclude and any(pattern == "" for pattern in args.exclude):
+        # An empty glob matches nothing, so --exclude '' used to be
+        # silently ignored while the user believed files were skipped.
+        print("error: --exclude pattern must not be empty", file=sys.stderr)
+        return 2
     try:
         key = load_key(args)
     except KeySourceError as exc:
@@ -1074,7 +1133,8 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        return check_checksums(args.check, args.algo, key, digest_length)
+        return check_checksums(args.check, args.algo, key, digest_length,
+                               progress=args.progress)
 
     if args.compare:
         # --compare is a flag and its two files are the PATH
@@ -1187,7 +1247,8 @@ def main(argv: list[str] | None = None) -> int:
         # Verify mode hashes one file directly and never walks.
         path = args.files[0]
         try:
-            digest = compute_hash(path, args.algo, key, digest_length)
+            digest = compute_hash(path, args.algo, key, digest_length,
+                                  progress=args.progress)
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",
@@ -1248,7 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        return verify_all(args.files[0], specs, key, digest_length)
+        return verify_all(args.files[0], specs, key, digest_length,
+                          progress=args.progress)
 
     if args.compare:
         if len(args.files) != 2:
@@ -1258,7 +1320,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         return compare_files(
-            args.files[0], args.files[1], args.algo, key, digest_length
+            args.files[0], args.files[1], args.algo, key, digest_length,
+            progress=args.progress,
         )
 
     if not args.files:
@@ -1290,7 +1353,8 @@ def main(argv: list[str] | None = None) -> int:
     lines: list[str] = []
     for path in files:
         try:
-            digest = compute_hash(path, args.algo, key, digest_length)
+            digest = compute_hash(path, args.algo, key, digest_length,
+                                  progress=args.progress)
         except OSError as exc:
             print(
                 f"hash_checker: {path}: {describe_error(path, exc)}",
