@@ -4,7 +4,7 @@ A tiny, dependency-free CLI to compute and verify file checksums
 (`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`,
 `shake_128`, `shake_256`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
-Current version: v1.10.0.
+Current version: v1.12.0.
 
 ## Install
 
@@ -69,7 +69,7 @@ length (the key is hashed to that length when it exceeds the block
 size: 168 bytes for shake_128, 136 for shake_256).
 
 Hash a whole directory tree, recursively — one line per file, sorted by
-path (directories passed as symlinks are followed, like symlinked files):
+path (a directory or file passed explicitly as a symlink is followed):
 
 ```bash
 python3 hash_checker.py photos/
@@ -176,7 +176,9 @@ Write the same lines to a checksum file instead of printing them with
 `--hmac` too). The output file itself is never hashed, even when it
 sits inside a walked directory, and on any hashing error nothing is
 written — a partial checksum file would look complete to whoever
-checks against it:
+checks against it. If the output file is the *only* file to hash
+(`--generate a.txt a.txt`), the run refuses with exit code `2`
+instead of overwriting it with an empty checksum file:
 
 ```bash
 python3 hash_checker.py --generate checksums.txt photos/
@@ -205,6 +207,52 @@ error instead of exiting 0 with no output:
 ```bash
 python3 hash_checker.py --exclude "*.log" --exclude "build/*" photos/
 python3 hash_checker.py --generate checksums.txt --exclude "*.tmp" src/
+```
+
+Keep only files within a size range with `--min-size SIZE` /
+`--max-size SIZE` (both bounds inclusive) while walking a directory.
+`SIZE` is a byte count, plain (`1024`) or with a suffix — `B`,
+`KB`/`MB`/`GB`/`TB`/`PB` (decimal, powers of 1000) or
+`KiB`/`MiB`/`GiB`/`TiB`/`PiB` (binary, powers of 1024) — and a
+fraction like `1.5MB` is allowed when it lands on a whole number of
+bytes. Like `--exclude`, the filter also applies to files named
+explicitly (naming a file does not exempt it) and composes with
+`--generate` and `--exclude`; unlike `--exclude`, filtered-out
+files are **not** silent — the run reports how many were skipped on
+stderr, and if the filter removes every file the run fails with
+exit code `2` instead of printing nothing. `--min-size` larger than
+`--max-size`, a negative size, or an unknown suffix is a usage
+error. The filters cannot be combined with `--check`, `--verify`,
+`--verify-all`, or `--compare`, which hash exactly the files they
+name:
+
+```bash
+python3 hash_checker.py --min-size 1KB --max-size 10MB photos/
+# hash_checker: 3 file(s) skipped by size filter (--min-size/--max-size)   (stderr)
+python3 hash_checker.py --generate checksums.txt --max-size 2GiB backups/
+```
+
+Symlinks *inside* a walked tree are not followed by default — a
+symlinked file and a symlinked directory are both skipped, reported on
+stderr, and make the exit code `2`, so a tree cannot silently pull in
+files from outside itself. (A path named explicitly on the command
+line is always followed, flag or no flag.) `--follow-symlinks` follows
+them instead: a symlinked file is hashed under the symlink's own path
+— listed even when its target is also in the tree, so a checksum file
+covers both paths — and a symlinked directory is descended into. A
+symlinked directory pointing at one of its own ancestors is reported
+as a loop and pruned instead of walked forever; a symlink to a FIFO,
+socket, or device node is reported and never opened; a broken or
+self-looping symlink is reported cleanly. Following symlinks never
+hangs. The flag composes with `--generate`, `--exclude` (which can
+also prune a symlinked directory by name), and
+`--min-size`/`--max-size` (a followed symlink is judged by its
+target's size); it cannot be combined with `--check`, `--verify`,
+`--verify-all`, or `--compare`, which hash exactly the files they name:
+
+```bash
+python3 hash_checker.py --follow-symlinks photos/
+python3 hash_checker.py --follow-symlinks --generate checksums.txt --exclude "*.tmp" src/
 ```
 
 ## Checking a checksum file
@@ -321,11 +369,14 @@ Exit codes:
   proves the files are unchanged relative to each other, not that
   either one is safe.
 - **Directories are walked recursively.** A directory argument hashes
-  every regular file under it, sorted by path. Symlinked directories
-  *inside* the tree are not followed (to avoid loops), and non-regular
-  files (FIFOs, sockets, device nodes) and broken symlinks are skipped —
-  each skipped entry is reported on stderr and makes the exit code `2`,
-  so nothing is ever skipped silently. Only regular files are hashed at
+  every regular file under it, sorted by path. Symlinks *inside* the
+  tree (to files and to directories) are not followed unless
+  `--follow-symlinks` is given, and non-regular files (FIFOs, sockets,
+  device nodes) and broken symlinks are skipped — each skipped entry
+  is reported on stderr and makes the exit code `2`, so nothing is
+  ever skipped silently. With `--follow-symlinks`, a symlinked
+  directory that points at an ancestor is still pruned as a loop, so
+  the walk always terminates. Only regular files are hashed at
   all: passing a FIFO, socket, or device node directly (e.g. `/dev/zero`)
   is refused with "Not a regular file" instead of hanging forever.
   `--verify` accepts a single file only, never a directory.

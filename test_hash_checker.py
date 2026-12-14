@@ -8,10 +8,10 @@ sha3_256 / sha3_512 / shake_128 / shake_256),
 the HMAC mode (checked against the published RFC 4231 / RFC 2202 test
 vectors, not against this tool's own output), the GNU-style filename
 escaping (including carriage returns), the --exclude glob, the
-duplicate-path dedupe, the --generate checksum-file mode,
+--min-size/--max-size size filters, the duplicate-path dedupe, the --generate checksum-file mode,
 the --check checksum-file mode, --verify-all (one file against several
-algorithms at once), --compare (two files by hash), and the
-non-regular-file refusals.
+algorithms at once), --compare (two files by hash), --follow-symlinks
+(symlinks inside a walked tree), and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -538,6 +538,26 @@ class GenerateTest(unittest.TestCase):
             os.umask(current_umask)
 
 
+    def test_generate_refuses_to_overwrite_its_only_input(self):
+        # REGRESSION: "--generate a.txt a.txt" removed the output
+        # file from the hash list (as documented), found nothing
+        # left, and overwrote a.txt with an empty checksum file,
+        # exiting 0 with "Wrote 0 checksum(s)" — destroying the
+        # input. It must refuse and leave the file untouched.
+        path = self.write("a.txt", b"important data\n")
+        res = run_cli(["--generate", path, path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("only file to hash", res.err)
+        self.assertEqual(Path(path).read_bytes(), b"important data\n")
+        # The documented cases still work: output inside a walked
+        # tree with other files is left out, not an error.
+        other = self.write("b.txt", b"b")
+        res = run_cli(["--generate", path, self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("Wrote 1 checksum(s)", res.out)
+        self.assertIn(other, Path(path).read_text(encoding="utf-8"))
+
+
 class CheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -986,6 +1006,127 @@ class ExcludeTest(unittest.TestCase):
         self.assertIn("--exclude cannot be combined with --verify", res.err)
 
 
+class SizeFilterTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, size: int) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(b"x" * size)
+        return path
+
+    def test_parse_size(self):
+        parse = hash_checker.parse_size
+        self.assertEqual(parse("0"), 0)
+        self.assertEqual(parse("1024"), 1024)
+        self.assertEqual(parse("512B"), 512)
+        self.assertEqual(parse("1KB"), 1000)
+        self.assertEqual(parse("1KiB"), 1024)
+        self.assertEqual(parse("1.5MB"), 1_500_000)
+        self.assertEqual(parse("2GiB"), 2 * 1024 ** 3)
+        self.assertEqual(parse(" 3 kb "), 3000)
+        self.assertEqual(parse("0.1KB"), 100)
+        for bad in ("", "-5", "abc", "5XB", "1.5", "1,000", "inf",
+                    "1e3", "KB"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse(bad)
+
+    def test_min_and_max_size_recursive_inclusive(self):
+        small = self.write("small.txt", 10)
+        mid = self.write("sub/mid.bin", 1000)
+        big = self.write("big.bin", 5000)
+        res = run_cli(["--min-size", "1000", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertNotIn(small, res.out)
+        self.assertIn(mid, res.out)   # bound is inclusive
+        self.assertIn(big, res.out)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+        res = run_cli(["--max-size", "1KB", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(small, res.out)
+        self.assertIn(mid, res.out)   # 1000 bytes == 1KB, inclusive
+        self.assertNotIn(big, res.out)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+        res = run_cli(["--min-size", "100", "--max-size", "2KiB",
+                       self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(mid, res.out)
+        self.assertNotIn(small, res.out)
+        self.assertNotIn(big, res.out)
+        self.assertIn("2 file(s) skipped by size filter", res.err)
+
+    def test_size_filter_applies_to_explicit_files_too(self):
+        # Same rule as --exclude, documented in the README: naming a
+        # file explicitly does not exempt it from the filter, but
+        # the skip is reported, never silent.
+        small = self.write("small.txt", 10)
+        big = self.write("big.bin", 5000)
+        res = run_cli(["--min-size", "1KB", small, big])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertNotIn(small, res.out)
+        self.assertIn(big, res.out)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+
+    def test_size_filter_everything_is_an_error(self):
+        self.write("a.txt", 10)
+        res = run_cli(["--min-size", "1MB", self.dir])
+        self.assertEqual(res.code, 2)
+        self.assertIn("filtered out every file", res.err)
+        self.assertEqual(res.out, "")
+
+    def test_size_filter_validation(self):
+        a = self.write("a.txt", 10)
+        for argv in (["--min-size", "-5", a],
+                     ["--min-size", "5XB", a],
+                     ["--max-size", "abc", a],
+                     ["--min-size", "2KB", "--max-size", "1KB", a]):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn("error:", res.err)
+            self.assertEqual(res.out, "")
+        res = run_cli(["--min-size", "2KB", "--max-size", "1KB", a])
+        self.assertIn("larger than --max-size", res.err)
+
+    def test_size_filter_composes_with_generate_and_exclude(self):
+        keep = self.write("keep.bin", 2000)
+        self.write("small.txt", 10)
+        self.write("skip.log", 3000)
+        out = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--generate", out, "--min-size", "1KB",
+                       "--exclude", "*.log", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("Wrote 1 checksum(s)", res.out)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+        lines = Path(out).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("  " + keep))
+
+    def test_size_filter_rejected_with_named_file_modes(self):
+        a = self.write("a.txt", 10)
+        b = self.write("b.txt", 10)
+        digest = hashlib.sha256(b"x" * 10).hexdigest()
+        for argv in (["--check", "sums.txt", "--min-size", "1"],
+                     ["--verify", digest, "--min-size", "1", a],
+                     ["--verify-all", f"sha256:{digest}",
+                      "--max-size", "1MB", a],
+                     ["--compare", "--min-size", "1", a, b]):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn("cannot be combined", res.err)
+
+    def test_missing_file_is_not_swallowed_by_size_filter(self):
+        missing = os.path.join(self.dir, "nope.txt")
+        res = run_cli(["--min-size", "1KB", missing])
+        self.assertEqual(res.code, 2)
+        self.assertIn("No such file", res.err)
+
+
 class VerifyAllTest(unittest.TestCase):
     """--verify-all: one file against several algorithms at once."""
 
@@ -1414,6 +1555,226 @@ class ProgressTest(HashCheckerTest):
         self.assertEqual(res.code, 2)
         self.assertIn("--exclude pattern must not be empty", res.err)
         self.assertEqual(res.out, "")
+
+
+
+class FollowSymlinksTest(unittest.TestCase):
+    """--follow-symlinks: follow symlinks inside a walked tree.
+
+    Without the flag, symlinks inside a walked tree (to files and to
+    directories) are skipped and reported; a path named explicitly
+    is always followed. With it, a symlinked file is hashed under
+    the symlink's own path and a symlinked directory is descended,
+    with ancestor loops pruned and non-regular targets refused.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def make_tree(self):
+        tree = os.path.join(self.dir, "tree")
+        os.makedirs(os.path.join(tree, "sub"))
+        outside = os.path.join(self.dir, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(tree, "a.txt"), "wb") as fh:
+            fh.write(b"abc")
+        with open(os.path.join(tree, "sub", "b.txt"), "wb") as fh:
+            fh.write(b"q")
+        with open(os.path.join(outside, "ext.txt"), "wb") as fh:
+            fh.write(b"xyz")
+        return tree, outside
+
+    def test_symlinked_file_skipped_by_default_hashed_with_flag(self):
+        tree, outside = self.make_tree()
+        link = os.path.join(tree, "linkfile.txt")
+        os.symlink(os.path.join(outside, "ext.txt"), link)
+        # A symlink to a file inside the tree gets its own line too:
+        # both paths are covered, with the same digest.
+        alink = os.path.join(tree, "alink.txt")
+        os.symlink("a.txt", alink)
+
+        res = run_cli([tree])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Symlinked file (not followed)", res.err)
+        self.assertNotIn("linkfile.txt", res.out)
+        self.assertNotIn("alink.txt", res.out)
+
+        res = run_cli(["--follow-symlinks", tree])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(
+            hashlib.sha256(b"xyz").hexdigest() + "  " + link, res.out)
+        self.assertIn(
+            hashlib.sha256(b"abc").hexdigest() + "  " + alink, res.out)
+        self.assertIn(
+            hashlib.sha256(b"abc").hexdigest() + "  "
+            + os.path.join(tree, "a.txt"), res.out)
+
+    def test_explicit_symlink_is_followed_without_flag(self):
+        tree, outside = self.make_tree()
+        link = os.path.join(tree, "linkfile.txt")
+        os.symlink(os.path.join(outside, "ext.txt"), link)
+        res = run_cli([link])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(hashlib.sha256(b"xyz").hexdigest(), res.out)
+
+    def test_symlinked_directory_descended_only_with_flag(self):
+        tree, outside = self.make_tree()
+        os.symlink(outside, os.path.join(tree, "linkdir"))
+        res = run_cli([tree])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Symlinked directory (not followed)", res.err)
+        self.assertNotIn("ext.txt", res.out)
+
+        res = run_cli(["--follow-symlinks", tree])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(
+            hashlib.sha256(b"xyz").hexdigest() + "  "
+            + os.path.join(tree, "linkdir", "ext.txt"), res.out)
+
+    def test_directory_loop_is_pruned_not_walked_forever(self):
+        tree, _outside = self.make_tree()
+        # sub/loop -> tree: an ancestor of itself.
+        os.symlink("..", os.path.join(tree, "sub", "loop"))
+        proc = subprocess.run(
+            [sys.executable, hash_checker.__file__,
+             "--follow-symlinks", tree],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(b"Symlinked directory loop (not followed)",
+                      proc.stderr)
+        self.assertIn(b"a.txt", proc.stdout)
+        # The tree is hashed once, not once per trip around the loop.
+        self.assertEqual(proc.stdout.count(b"a.txt"), 1)
+
+    def test_broken_and_self_looping_symlinks_are_clean_problems(self):
+        tree, _outside = self.make_tree()
+        os.symlink("/nonexistent", os.path.join(tree, "broken.txt"))
+        os.symlink("selfloop", os.path.join(tree, "selfloop"))
+        for argv in ([tree], ["--follow-symlinks", tree]):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn("Broken symlink", res.err)
+            self.assertIn("Symlink loop", res.err)
+            self.assertIn("a.txt", res.out)
+
+    def test_symlink_to_fifo_is_refused_fast_with_flag(self):
+        tree, outside = self.make_tree()
+        fifo = os.path.join(outside, "pipe")
+        os.mkfifo(fifo)
+        os.symlink(fifo, os.path.join(tree, "pipelink"))
+        proc = subprocess.run(
+            [sys.executable, hash_checker.__file__,
+             "--follow-symlinks", tree],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(b"Not a regular file", proc.stderr)
+        self.assertIn(b"a.txt", proc.stdout)
+
+    def test_composes_with_generate_and_exclude(self):
+        tree, outside = self.make_tree()
+        os.symlink(os.path.join(outside, "ext.txt"),
+                   os.path.join(tree, "linkfile.txt"))
+        os.symlink("a.txt", os.path.join(tree, "alink.txt"))
+        os.symlink(outside, os.path.join(tree, "linkdir"))
+        sums = os.path.join(self.dir, "sums.txt")
+        res = run_cli(["--follow-symlinks", "--generate", sums,
+                       "--exclude", "linkfile.txt",
+                       "--exclude", "linkdir", tree])
+        self.assertEqual(res.code, 0, res.err)
+        with open(sums, encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("alink.txt", content)
+        self.assertNotIn("linkfile.txt", content)
+        self.assertNotIn("ext.txt", content)
+        # And the generated file verifies, symlink path included.
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("alink.txt: OK", res.out)
+
+    def test_composes_with_size_filter_by_target_size(self):
+        tree, outside = self.make_tree()
+        big = os.path.join(outside, "big.bin")
+        with open(big, "wb") as fh:
+            fh.write(b"x" * 100)
+        os.symlink(big, os.path.join(tree, "biglink.bin"))
+        res = run_cli(["--follow-symlinks", "--max-size", "10", tree])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertNotIn("biglink.bin", res.out)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+
+    def test_rejected_with_named_file_modes(self):
+        tree, _outside = self.make_tree()
+        path = os.path.join(tree, "a.txt")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        for argv in (
+            ["--follow-symlinks", "--verify", digest, path],
+            ["--follow-symlinks", "--verify-all",
+             f"sha256:{digest}", path],
+            ["--follow-symlinks", "--compare", path, path],
+            ["--follow-symlinks", "--check", path],
+        ):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn("--follow-symlinks cannot be combined",
+                          res.err)
+
+    def test_version_is_1_12_0(self):
+        self.assertEqual(hash_checker.__version__, "1.12.0")
+
+
+class OverlappingRootsFixTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def test_problems_and_filter_counts_reported_once(self):
+        # REGRESSION: overlapping roots (a directory and its own
+        # subdirectory, or the same directory twice) hashed each
+        # file once, but reported each skipped entry and counted
+        # each size-filtered file once per root — a broken symlink
+        # under both roots was reported twice, and the size-filter
+        # message claimed 2 files skipped for a single file.
+        sub = os.path.join(self.dir, "sub")
+        os.makedirs(sub)
+        self.write("sub/b.txt", b"q")
+        self.write("a.log", b"abc")
+        os.symlink("/nonexistent", os.path.join(sub, "broken.txt"))
+
+        res = run_cli(["--min-size", "100", sub, sub])
+        self.assertEqual(res.code, 2)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+        self.assertEqual(res.err.count("Broken symlink"), 1)
+
+        files, problems, excluded, size_filtered = \
+            hash_checker.collect_files(
+                [self.dir, sub], exclude=["*.log"], min_size=100)
+        self.assertEqual(excluded, 1)
+        self.assertEqual(size_filtered, 1)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(files, [])
 
 
 if __name__ == "__main__":

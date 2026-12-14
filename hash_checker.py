@@ -27,6 +27,8 @@ Usage:
     python hash_checker.py --check checksums.txt
     python hash_checker.py --check checksums.txt --algo sha512
     python hash_checker.py --exclude "*.tmp" --exclude "build/*" DIR
+    python hash_checker.py --min-size 1KB --max-size 10MB DIR
+    python hash_checker.py --follow-symlinks DIR
     python hash_checker.py --hmac --key SECRET FILE
     python hash_checker.py --hmac --key-file key.txt --algo sha256 FILE
     python hash_checker.py --hmac --key-env MY_KEY FILE
@@ -55,11 +57,26 @@ are never both loaded into memory, so it works on files of any size.
 
 Directories given on the command line are walked recursively and every
 regular file under them is hashed, one "<hash>  <path>" line per file,
-sorted by path so output is deterministic. Symlinked directories inside
-a walked tree are not followed, and non-regular files (FIFOs, sockets,
-device nodes) and broken symlinks are skipped; each skipped entry is
-reported on stderr and makes the exit code 2, so nothing is ever
-skipped silently.
+sorted by path so output is deterministic. Symlinks inside a walked
+tree — to files and to directories alike — are not followed by
+default, and non-regular files (FIFOs, sockets, device nodes) and
+broken symlinks are skipped; each skipped entry is reported on stderr
+and makes the exit code 2, so nothing is ever skipped silently. A path
+named explicitly on the command line is always followed through
+symlinks, flag or no flag.
+
+--follow-symlinks follows the symlinks inside a walked tree instead:
+a symlinked file is hashed under the symlink's own path (listed even
+when its target is also in the tree, so a checksum file covers both
+paths), and a symlinked directory is descended into. A symlinked
+directory pointing at one of its own ancestors is reported as a loop
+and pruned rather than walked forever; a symlink to a FIFO, socket,
+or device node is reported and never opened; a broken or self-looping
+symlink is reported cleanly. It composes with --generate, --exclude,
+and --min-size/--max-size (a followed symlink is judged by its
+target's size); it cannot be combined with --check, --verify,
+--verify-all, or --compare, which hash exactly the files they name
+(and already follow a symlink named there).
 
 HMAC mode (--hmac, or any --key / --key-file / --key-env option) computes
 a keyed HMAC instead of a plain hash, using the same algorithm (default
@@ -86,6 +103,19 @@ the exclusion also applies to files named explicitly. It composes
 with --generate; it cannot be combined with --check or --verify,
 which do not walk directories.
 
+--min-size / --max-size SIZE keep only files whose size is within
+the given bounds (both bounds inclusive) while hashing directories
+recursively; like --exclude, they also apply to files named
+explicitly, and they compose with --generate. SIZE is a byte count,
+plain ("1024") or with a suffix: B, KB/MB/GB/TB/PB (decimal, powers
+of 1000) or KiB/MiB/GiB/TiB/PiB (binary, powers of 1024), optionally
+with a decimal fraction ("1.5MB") as long as it lands on a whole
+number of bytes. Unlike --exclude, size-filtered files are not
+silent: the run reports how many were skipped on stderr, and if the
+filter removes every file the run fails with exit code 2 instead of
+printing nothing. They cannot be combined with --check, --verify,
+--verify-all, or --compare, which hash exactly the files they name.
+
 --check reads a checksum file back (the files --generate writes, or
 any sha256sum-style file) and verifies every listed file, printing
 "<path>: OK" / "<path>: FAILED" / "<path>: FAILED open or read" per
@@ -108,6 +138,8 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
+import errno
 import fnmatch
 import hashlib
 import hmac
@@ -136,7 +168,7 @@ DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
-__version__ = "1.10.0"
+__version__ = "1.12.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -396,64 +428,213 @@ def _matches_exclude(path: str, rel: str, patterns: list[str]) -> bool:
     )
 
 
+_SIZE_SUFFIXES = {
+    "": 1, "b": 1,
+    "kb": 1000, "mb": 1000 ** 2, "gb": 1000 ** 3,
+    "tb": 1000 ** 4, "pb": 1000 ** 5,
+    "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3,
+    "tib": 1024 ** 4, "pib": 1024 ** 5,
+}
+_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?|\.\d+)\s*([a-zA-Z]{0,3})$")
+
+
+def parse_size(text: str, option: str = "--min-size") -> int:
+    """Parse a --min-size / --max-size value into a byte count.
+
+    Accepts a plain byte count ("1024"), or a number with a suffix:
+    B, KB/MB/GB/TB/PB (decimal, powers of 1000 — the same split the
+    data units use elsewhere) or KiB/MiB/GiB/TiB/PiB (binary, powers
+    of 1024). A decimal fraction is allowed ("1.5MB" = 1,500,000
+    bytes) as long as the result is a whole number of bytes; the
+    arithmetic is exact (Decimal), so "0.1KB" is exactly 100.
+    Raises ValueError with a user-facing message for anything else:
+    negative, empty, non-numeric, an unknown suffix, or a fraction
+    of a byte.
+    """
+    match = _SIZE_RE.match(text.strip())
+    if not match or match.group(2).lower() not in _SIZE_SUFFIXES:
+        raise ValueError(
+            f"{option} {text!r} is not a valid size (expected a "
+            "non-negative byte count, optionally with a B, KB/MB/GB/"
+            "TB/PB or KiB/MiB/GiB/TiB/PiB suffix, e.g. 1024, 512KB, "
+            "1.5MB, 2GiB)"
+        )
+    number, suffix = match.groups()
+    result = Decimal(number) * _SIZE_SUFFIXES[suffix.lower()]
+    if result != result.to_integral_value():
+        raise ValueError(
+            f"{option} {text!r} is not a whole number of bytes"
+        )
+    return int(result)
+
+
+def _within_size(path: str, min_size: int | None,
+                 max_size: int | None) -> bool:
+    """True when *path*'s size is within the (inclusive) bounds.
+
+    A path that cannot be stat'ed, or is not a regular file, counts
+    as within bounds: it stays in the list so the hashing step
+    reports the real problem (missing file, FIFO, ...) instead of
+    the size filter silently swallowing it.
+    """
+    if min_size is None and max_size is None:
+        return True
+    try:
+        mode = os.stat(path).st_mode  # follows symlinks
+    except OSError:
+        return True
+    if not stat.S_ISREG(mode):
+        return True
+    size = os.path.getsize(path)
+    if min_size is not None and size < min_size:
+        return False
+    if max_size is not None and size > max_size:
+        return False
+    return True
+
+
 def collect_files(
-    paths: list[str], exclude: list[str] | None = None
-) -> tuple[list[str], list[tuple[str, str]], int]:
+    paths: list[str], exclude: list[str] | None = None,
+    min_size: int | None = None, max_size: int | None = None,
+    follow_symlinks: bool = False,
+) -> tuple[list[str], list[tuple[str, str]], int, int]:
     """Expand CLI *paths* into a sorted list of regular files to hash.
 
     Directories are walked recursively; plain files are taken as-is.
     A path given explicitly is followed through symlinks (a symlinked
     file hashes as its target; a symlinked directory is walked as its
-    target).
+    target), with or without *follow_symlinks* — naming a path is
+    already the instruction to hash what it points at.
 
-    Returns (files, problems, excluded): *files* is sorted by path
+    Symlinks found *inside* a walked tree are a different matter.
+    By default they are not followed: a symlinked file and a
+    symlinked directory are both skipped and reported, so a tree
+    cannot silently pull in files from outside itself. With
+    *follow_symlinks* they are followed instead: a symlinked file is
+    hashed under the symlink's own path (even when its target is
+    also in the tree — both paths get a line, so a checksum file
+    covers both), and a symlinked directory is descended into.
+    A symlinked directory that points at one of its own ancestors
+    would loop forever, so it is reported and pruned instead of
+    descended; a symlink to a non-regular file (FIFO, socket, device
+    node) is reported and never opened, and a broken or self-looping
+    symlink is reported — following symlinks never hangs.
+
+    Returns (files, problems, excluded, size_filtered): *files* is
+    sorted by path
     string so output is deterministic, with duplicates removed — the
     same file given twice, or once directly and once inside a walked
     directory, is hashed once, not twice; *problems* lists (path,
-    reason) for entries that were skipped — symlinked directories
-    inside a walked tree (not followed, to avoid loops), non-regular
+    reason) for entries that were skipped — symlinks inside a walked
+    tree (not followed, unless *follow_symlinks*), non-regular
     files, broken symlinks, and directories that could not be listed.
     The caller reports each problem; nothing is skipped silently.
+    Overlapping roots (a directory and its own subdirectory, or the
+    same directory twice) report each problem and count each
+    filtered file only once, the same way the files themselves are
+    hashed only once — they used to be reported/counted per root.
     *excluded* counts the files --exclude removed: an exclusion is a
     user request, not a problem, so excluded files are skipped
     silently and never appear in *problems*. *exclude* is a list of
     fnmatch globs; each is matched against the file's base name and
     against its path relative to the walked directory (for a file
-    named explicitly, the path as given on the command line).
+    named explicitly, the path as given on the command line). It
+    also matches a symlinked directory's name, pruning it silently
+    instead of reporting it as skipped.
+    *size_filtered* counts the regular files --min-size / --max-size
+    removed (bounds inclusive, applied to walked and explicitly
+    named files alike, like --exclude; a followed symlink is judged
+    by its target's size); the caller reports the
+    count, so a size filter is never silent either.
     """
-    files: list[str] = []
+    # (path, via_symlink): via_symlink marks entries reached through
+    # a symlink inside a walked tree (the symlink itself, or a file
+    # under a followed symlinked directory). Those are listed per
+    # path, not deduped against their target — see the docstring.
+    files: list[tuple[str, bool]] = []
     problems: list[tuple[str, str]] = []
-    excluded = 0
+    # Excluded / size-filtered entries are counted by absolute path
+    # so overlapping roots cannot count the same file twice.
+    excluded_paths: set[str] = set()
+    size_filtered_paths: set[str] = set()
     patterns = exclude or []
 
     def on_walk_error(exc: OSError) -> None:
         name = getattr(exc, "filename", None) or "<unknown>"
         problems.append((name, describe_error(name, exc)))
 
+    def symlink_problem(full: str) -> str:
+        """Reason a symlink cannot be followed: broken or looping."""
+        try:
+            os.stat(full)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return "Symlink loop (target cannot be resolved)"
+        return "Broken symlink (target does not exist)"
+
     for path in paths:
         if os.path.isdir(path):
             # os.walk follows the top-level path itself (even if it is
-            # a symlink to a directory) but, with followlinks=False,
-            # never descends into symlinked directories found inside.
-            for root, dirnames, filenames in os.walk(path, onerror=on_walk_error):
+            # a symlink to a directory). followlinks=True lets it
+            # descend into symlinked directories found inside, but
+            # only the ones kept below: dirnames is pruned in place
+            # (topdown) before any descent, so a symlinked directory
+            # is entered only when follow_symlinks is on and it does
+            # not point at an ancestor. root_chain[root] is the tuple of
+            # real paths from the walked root down to root, and
+            # root_via_symlink[root] says whether root was reached
+            # through a followed symlinked directory.
+            root_chain: dict[str, tuple[str, ...]] = {
+                path: (os.path.realpath(path),)
+            }
+            root_via_symlink: dict[str, bool] = {path: False}
+            for root, dirnames, filenames in os.walk(
+                    path, onerror=on_walk_error, followlinks=True):
                 dirnames.sort()
+                chain = root_chain.get(root, (os.path.realpath(root),))
+                via_symlink = root_via_symlink.get(root, False)
                 for dirname in list(dirnames):
                     full = os.path.join(root, dirname)
                     if os.path.islink(full):
-                        problems.append(
-                            (full, "Symlinked directory (not followed)")
-                        )
-                        dirnames.remove(dirname)
+                        if patterns and _matches_exclude(
+                            full, os.path.relpath(full, path), patterns
+                        ):
+                            excluded_paths.add(os.path.abspath(full))
+                            dirnames.remove(dirname)
+                        elif not follow_symlinks:
+                            problems.append(
+                                (full, "Symlinked directory (not followed)")
+                            )
+                            dirnames.remove(dirname)
+                        elif os.path.realpath(full) in chain:
+                            # Points at an ancestor (or itself):
+                            # descending would walk the same tree
+                            # forever, so report and prune it.
+                            problems.append(
+                                (full, "Symlinked directory loop "
+                                       "(not followed)")
+                            )
+                            dirnames.remove(dirname)
+                        else:
+                            root_chain[full] = chain + (
+                                os.path.realpath(full),)
+                            root_via_symlink[full] = True
+                    else:
+                        root_chain[full] = chain + (
+                            os.path.realpath(full),)
+                        root_via_symlink[full] = via_symlink
                 filenames.sort()
                 for filename in filenames:
                     full = os.path.join(root, filename)
                     if patterns and _matches_exclude(
                         full, os.path.relpath(full, path), patterns
                     ):
-                        excluded += 1
+                        excluded_paths.add(os.path.abspath(full))
                     elif os.path.islink(full) and not os.path.exists(full):
+                        problems.append((full, symlink_problem(full)))
+                    elif os.path.islink(full) and not follow_symlinks:
                         problems.append(
-                            (full, "Broken symlink (target does not exist)")
+                            (full, "Symlinked file (not followed)")
                         )
                     elif not os.path.isfile(full):
                         problems.append(
@@ -462,29 +643,56 @@ def collect_files(
                                 "Not a regular file (FIFO, socket, or device node)",
                             )
                         )
+                    elif not _within_size(full, min_size, max_size):
+                        size_filtered_paths.add(os.path.abspath(full))
                     else:
-                        files.append(full)
+                        files.append(
+                            (full, via_symlink or os.path.islink(full)))
         elif patterns and _matches_exclude(path, path, patterns):
-            excluded += 1
+            excluded_paths.add(os.path.abspath(path))
+        elif not _within_size(path, min_size, max_size):
+            size_filtered_paths.add(os.path.abspath(path))
         else:
-            files.append(path)
+            files.append((path, False))
 
-    files.sort()
+    files.sort(key=lambda item: item[0])
     # The same path can reach the list twice: given explicitly twice,
     # or once directly and once inside a walked directory. Hashing it
     # twice prints a duplicate line and doubles the work, so dedupe.
     # Dedupe by real path, not by spelling: "a.txt" and "./a.txt" are
     # the same file and used to be hashed twice. The first (sorted)
-    # spelling is the one printed.
-    seen: set[str] = set()
+    # spelling is the one printed. Entries reached through a followed
+    # symlink are the exception: the symlink's own path is a distinct
+    # directory entry a checksum file should cover, so it is listed
+    # even when its target is listed too — only an exact repeat of
+    # the same path is deduped for those.
+    seen_paths: set[str] = set()
+    seen_real: set[str] = set()
     unique: list[str] = []
-    for path in files:
-        key = os.path.realpath(path)
-        if key in seen:
+    for path, via_symlink in files:
+        absolute = os.path.abspath(path)
+        if absolute in seen_paths:
             continue
-        seen.add(key)
+        seen_paths.add(absolute)
+        if not via_symlink:
+            key = os.path.realpath(path)
+            if key in seen_real:
+                continue
+            seen_real.add(key)
         unique.append(path)
-    return unique, problems, excluded
+    # Overlapping roots walk the same subtree twice, so the same
+    # skipped entry used to be reported once per root. Report each
+    # (path, reason) once, keeping the first spelling seen.
+    seen_problems: set[tuple[str, str]] = set()
+    unique_problems: list[tuple[str, str]] = []
+    for problem_path, reason in problems:
+        key = (os.path.abspath(problem_path), reason)
+        if key in seen_problems:
+            continue
+        seen_problems.add(key)
+        unique_problems.append((problem_path, reason))
+    return (unique, unique_problems,
+            len(excluded_paths), len(size_filtered_paths))
 
 
 def _target_mode(path: str) -> int:
@@ -993,6 +1201,43 @@ def build_parser() -> argparse.ArgumentParser:
         "--check or --verify; composes with --generate.",
     )
     parser.add_argument(
+        "--min-size",
+        metavar="SIZE",
+        default=None,
+        help="only hash files of at least SIZE bytes (inclusive) when "
+        "walking directories; also applies to files named explicitly, "
+        "like --exclude, and composes with --generate. SIZE is a byte "
+        "count, plain ('1024') or with a suffix: B, KB/MB/GB/TB/PB "
+        "(decimal, powers of 1000) or KiB/MiB/GiB/TiB/PiB (binary, "
+        "powers of 1024); a fraction like '1.5MB' is allowed if it "
+        "lands on a whole number of bytes. Files the filter removes "
+        "are counted on stderr, never skipped silently. Cannot be "
+        "combined with --check, --verify, --verify-all, or --compare.",
+    )
+    parser.add_argument(
+        "--max-size",
+        metavar="SIZE",
+        default=None,
+        help="only hash files of at most SIZE bytes (inclusive); "
+        "same SIZE format and rules as --min-size. When both are "
+        "given, --min-size must not exceed --max-size.",
+    )
+    parser.add_argument(
+        "--follow-symlinks",
+        action="store_true",
+        help="follow symlinks found inside walked directories: hash a "
+        "symlinked file under the symlink's own path (listed even when "
+        "its target is also in the tree) and descend into symlinked "
+        "directories. Without it, symlinks inside a walked tree are "
+        "skipped and reported (a path named explicitly is always "
+        "followed). A symlinked directory pointing at an ancestor is "
+        "reported as a loop and pruned, a symlink to a FIFO/socket/"
+        "device node is reported and never opened, and a broken "
+        "symlink is reported. Composes with --generate, --exclude and "
+        "--min-size/--max-size; cannot be combined with --check, "
+        "--verify, --verify-all, or --compare.",
+    )
+    parser.add_argument(
         "--hmac",
         action="store_true",
         help="compute a keyed HMAC instead of a plain hash, using --algo "
@@ -1046,6 +1291,23 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --exclude pattern must not be empty", file=sys.stderr)
         return 2
     try:
+        min_size = (parse_size(args.min_size, "--min-size")
+                    if args.min_size is not None else None)
+        max_size = (parse_size(args.max_size, "--max-size")
+                    if args.max_size is not None else None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if (min_size is not None and max_size is not None
+            and min_size > max_size):
+        print(
+            f"error: --min-size ({args.min_size}) is larger than "
+            f"--max-size ({args.max_size}); no file could match",
+            file=sys.stderr,
+        )
+        return 2
+    size_filter = min_size is not None or max_size is not None
+    try:
         key = load_key(args)
     except KeySourceError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1094,11 +1356,27 @@ def main(argv: list[str] | None = None) -> int:
         label += f"-{digest_length}"
 
     if args.check is not None:
+        if args.follow_symlinks:
+            print(
+                "error: --follow-symlinks cannot be combined with "
+                "--check (--check reads paths from the checksum file, "
+                "it does not walk directories)",
+                file=sys.stderr,
+            )
+            return 2
         if args.exclude:
             print(
                 "error: --exclude cannot be combined with --check "
                 "(--check reads paths from the checksum file, it does "
                 "not walk directories)",
+                file=sys.stderr,
+            )
+            return 2
+        if size_filter:
+            print(
+                "error: --min-size/--max-size cannot be combined with "
+                "--check (--check reads paths from the checksum file, "
+                "it does not walk directories)",
                 file=sys.stderr,
             )
             return 2
@@ -1166,6 +1444,20 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if size_filter:
+            print(
+                "error: --min-size/--max-size cannot be combined with "
+                "--compare (--compare hashes exactly two named files)",
+                file=sys.stderr,
+            )
+            return 2
+        if args.follow_symlinks:
+            print(
+                "error: --follow-symlinks cannot be combined with "
+                "--compare (--compare hashes exactly two named files)",
+                file=sys.stderr,
+            )
+            return 2
 
     if args.verify is not None and args.generate is not None:
         print(
@@ -1196,10 +1488,42 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if args.verify_all is not None and size_filter:
+        print(
+            "error: --min-size/--max-size cannot be combined with "
+            "--verify-all (--verify-all hashes exactly one named file)",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.verify is not None and args.exclude:
         print(
             "error: --exclude cannot be combined with --verify "
             "(--verify hashes exactly one named file)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.follow_symlinks and args.verify_all is not None:
+        print(
+            "error: --follow-symlinks cannot be combined with "
+            "--verify-all (--verify-all hashes exactly one named file)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.follow_symlinks and args.verify is not None:
+        print(
+            "error: --follow-symlinks cannot be combined with "
+            "--verify (--verify hashes exactly one named file)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify is not None and size_filter:
+        print(
+            "error: --min-size/--max-size cannot be combined with "
+            "--verify (--verify hashes exactly one named file)",
             file=sys.stderr,
         )
         return 2
@@ -1328,22 +1652,59 @@ def main(argv: list[str] | None = None) -> int:
         print("error: expected at least one PATH to hash", file=sys.stderr)
         return 2
 
-    files, problems, excluded = collect_files(args.files, exclude=args.exclude)
+    files, problems, excluded, size_filtered = collect_files(
+        args.files, exclude=args.exclude,
+        min_size=min_size, max_size=max_size,
+        follow_symlinks=args.follow_symlinks)
 
+    removed_output = False
     if args.generate is not None:
         # Never hash the output file itself: it would be a stale hash
         # of the previous contents, or of a half-written file.
         out_abs = os.path.realpath(args.generate)
-        files = [p for p in files if os.path.realpath(p) != out_abs]
+        kept = [p for p in files if os.path.realpath(p) != out_abs]
+        removed_output = len(kept) != len(files)
+        files = kept
 
-    if not files and not problems and excluded:
-        # Every candidate was excluded: say so instead of exiting 0
-        # with no output, the way an empty directory does.
+    if removed_output and not files and not problems:
+        # The output file was the only thing to hash, so writing
+        # would replace it with an empty checksum file: "--generate
+        # a.txt a.txt" used to wipe a.txt and exit 0 reporting
+        # "Wrote 0 checksum(s)". Refuse instead of destroying it.
+        # (An empty directory still writes an empty checksum file,
+        # and an output file inside a walked tree with other files
+        # is still simply left out, as documented.)
         print(
-            "error: --exclude excluded every file to hash",
+            f"error: --generate {args.generate} is the only file to "
+            "hash; refusing to overwrite it with an empty checksum "
+            "file",
             file=sys.stderr,
         )
         return 2
+
+    if not files and not problems and (excluded or size_filtered):
+        # Every candidate was filtered out: say so instead of
+        # exiting 0 with no output, the way an empty directory does.
+        if excluded and size_filtered:
+            reason = "--exclude and the size filter removed"
+        elif size_filtered:
+            reason = "--min-size/--max-size filtered out"
+        else:
+            reason = "--exclude excluded"
+        print(
+            f"error: {reason} every file to hash",
+            file=sys.stderr,
+        )
+        return 2
+
+    if size_filtered:
+        # A size filter is a user request, not a problem — but it is
+        # reported, never silent, so a missing line is explainable.
+        print(
+            f"hash_checker: {size_filtered} file(s) skipped by size "
+            "filter (--min-size/--max-size)",
+            file=sys.stderr,
+        )
 
     had_error = False
     for path, reason in problems:
