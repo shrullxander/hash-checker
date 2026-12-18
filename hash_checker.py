@@ -24,9 +24,12 @@ Usage:
     python hash_checker.py --generate checksums.txt FILE [FILE ...]
     python hash_checker.py --generate checksums.txt --algo sha512 DIR
     python hash_checker.py --generate checksums.txt --exclude "*.log" DIR
+    python hash_checker.py --manifest-json manifest.json DIR
+    python hash_checker.py --manifest-json - FILE [FILE ...]   # JSON on stdout
+    python hash_checker.py --generate checksums.txt --manifest-json manifest.json DIR
     python hash_checker.py --check checksums.txt
     python hash_checker.py --check checksums.txt --algo sha512
-    python hash_checker.py --exclude "*.tmp" --exclude "build/*" DIR
+    python hash_checker.py --exclude "*.tmp" --exclude "build/**" DIR
     python hash_checker.py --min-size 1KB --max-size 10MB DIR
     python hash_checker.py --follow-symlinks DIR
     python hash_checker.py --hmac --key SECRET FILE
@@ -47,7 +50,28 @@ pairs name their own algorithms, so --algo does not gate it there.
 --progress shows a per-file progress bar on stderr while hashing
 (stdout stays clean, so checksum lines remain pipeable). It works in
 every mode that hashes: plain, --verify, --verify-all, --compare,
---generate, and --check.
+--generate, --manifest-json, and --check.
+
+--manifest-json PATH writes a JSON manifest of the hashed files
+instead of printing checksum lines: a top-level object naming the
+format, algorithm, HMAC mode, and shake digest length, plus a
+"files" list with one {"path", "algorithm", "digest", "size"}
+entry per file, in the same sorted order as the checksum lines.
+There is deliberately no timestamp, so re-running over an unchanged
+tree produces a byte-identical manifest. "--manifest-json -" prints
+the JSON on stdout (and nothing else there) for piping into other
+tools. It composes with recursive hashing, --exclude,
+--min-size/--max-size, --follow-symlinks, --algo/--digest-length,
+HMAC mode (the key itself is never written; only "hmac": true), and
+--generate (both files are written from the same hashing pass —
+except that "-" cannot combine with --generate, whose summary line
+would corrupt the JSON). Like --generate, the manifest file itself
+is never hashed even inside a walked directory, refusing to
+overwrite it when it is the only input, an existing manifest is
+overwritten atomically (temp file + rename, normal permissions),
+and on any hashing error nothing is written or printed. It cannot
+be combined with --verify, --verify-all, --compare, or --check,
+which hash exactly the files they name.
 
 --compare hashes two files with the same algorithm (and the same key
 in HMAC mode) and reports IDENTICAL or DIFFERENT with the digests;
@@ -72,9 +96,10 @@ paths), and a symlinked directory is descended into. A symlinked
 directory pointing at one of its own ancestors is reported as a loop
 and pruned rather than walked forever; a symlink to a FIFO, socket,
 or device node is reported and never opened; a broken or self-looping
-symlink is reported cleanly. It composes with --generate, --exclude,
-and --min-size/--max-size (a followed symlink is judged by its
-target's size); it cannot be combined with --check, --verify,
+symlink is reported cleanly. It composes with --generate,
+--manifest-json, --exclude, and --min-size/--max-size (a followed
+symlink is judged by its target's size); it cannot be combined
+with --check, --verify,
 --verify-all, or --compare, which hash exactly the files they name
 (and already follow a symlink named there).
 
@@ -97,17 +122,23 @@ itself is never hashed, even when it sits inside a walked directory.
 
 --exclude PATTERN (repeatable) skips files matching a glob while
 walking directories: the pattern matches the file name ("*.log") or
-the path relative to the walked directory ("sub/*.tmp"). Excluded
-files are skipped silently (they are not reported as problems) and
-the exclusion also applies to files named explicitly. It composes
-with --generate; it cannot be combined with --check or --verify,
-which do not walk directories.
+the path relative to the walked directory ("sub/*.tmp"). Matching
+is per path segment: "*" and "?" never cross "/", so "sub/*.tmp"
+matches "sub/a.tmp" but not "sub/deep/b.tmp"; a whole "**" segment
+matches zero or more segments, so "build/**" excludes everything
+under build/ at any depth and "**/*.tmp" excludes .tmp files at
+any depth. Excluded files are skipped silently (they are not
+reported as problems) and the exclusion also applies to files named
+explicitly. It composes with --generate and --manifest-json; it
+cannot be combined with --check or --verify, which do not walk
+directories.
 
 --min-size / --max-size SIZE keep only files whose size is within
 the given bounds (both bounds inclusive) while hashing directories
 recursively; like --exclude, they also apply to files named
-explicitly, and they compose with --generate. SIZE is a byte count,
-plain ("1024") or with a suffix: B, KB/MB/GB/TB/PB (decimal, powers
+explicitly, and they compose with --generate and --manifest-json.
+SIZE is a byte count, plain ("1024") or with a suffix: B,
+KB/MB/GB/TB/PB (decimal, powers
 of 1000) or KiB/MiB/GiB/TiB/PiB (binary, powers of 1024), optionally
 with a decimal fraction ("1.5MB") as long as it lands on a whole
 number of bytes. Unlike --exclude, size-filtered files are not
@@ -141,8 +172,10 @@ import argparse
 from decimal import Decimal
 import errno
 import fnmatch
+from functools import lru_cache
 import hashlib
 import hmac
+import json
 import os
 import re
 import stat
@@ -168,7 +201,7 @@ DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
-__version__ = "1.12.0"
+__version__ = "1.13.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -412,17 +445,56 @@ def describe_error(path: str, exc: OSError) -> str:
     return str(exc) or exc.__class__.__name__
 
 
+def _glob_match(pattern: str, candidate: str) -> bool:
+    """True when *candidate* matches the --exclude glob *pattern*.
+
+    Both are "/"-separated paths, matched segment by segment: each
+    pattern segment is an fnmatch glob for one candidate segment, so
+    "*" and "?" never cross "/" — "sub/*.tmp" matches "sub/a.tmp"
+    but not "sub/deep/b.tmp". A whole "**" segment matches zero or
+    more candidate segments, so "build/**" matches everything under
+    build/ at any depth and "**/*.tmp" matches .tmp files at any
+    depth (including the top level, where "**" matches zero).
+    """
+    pattern_segments = pattern.split("/")
+    candidate_segments = candidate.split("/")
+
+    @lru_cache(maxsize=None)
+    def match_from(pattern_index: int, candidate_index: int) -> bool:
+        if pattern_index == len(pattern_segments):
+            return candidate_index == len(candidate_segments)
+        segment = pattern_segments[pattern_index]
+        if segment == "**":
+            return any(
+                match_from(pattern_index + 1, skip_to)
+                for skip_to in range(
+                    candidate_index, len(candidate_segments) + 1)
+            )
+        return (
+            candidate_index < len(candidate_segments)
+            and fnmatch.fnmatch(
+                candidate_segments[candidate_index], segment)
+            and match_from(pattern_index + 1, candidate_index + 1)
+        )
+
+    return match_from(0, 0)
+
+
 def _matches_exclude(path: str, rel: str, patterns: list[str]) -> bool:
     """True when *path* matches any --exclude glob.
 
     A pattern matches the file's base name ("*.log") or its path
     relative to the walked directory ("sub/*.tmp", always with "/"
-    separators). Matching is fnmatch, so "*" does not cross "/":
-    "sub/*.tmp" matches "sub/a.tmp" but not "sub/deep/b.tmp".
+    separators). Matching is per path segment (see _glob_match):
+    "*" does not cross "/", so "sub/*.tmp" matches "sub/a.tmp" but
+    not "sub/deep/b.tmp", while a "**" segment crosses segments
+    ("build/**", "**/*.tmp"). This used to hand the whole path to
+    fnmatch.fnmatch, whose "*" DOES cross "/" — "sub/*.tmp" silently
+    excluded nested files too, contradicting the documented rule.
     """
     candidates = {os.path.basename(path), rel.replace(os.sep, "/")}
     return any(
-        fnmatch.fnmatch(candidate, pattern)
+        _glob_match(pattern, candidate)
         for candidate in candidates
         for pattern in patterns
     )
@@ -536,7 +608,9 @@ def collect_files(
     *excluded* counts the files --exclude removed: an exclusion is a
     user request, not a problem, so excluded files are skipped
     silently and never appear in *problems*. *exclude* is a list of
-    fnmatch globs; each is matched against the file's base name and
+    per-segment globs (see _glob_match: "*" never crosses "/", a
+    "**" segment matches zero or more segments); each is matched
+    against the file's base name and
     against its path relative to the walked directory (for a file
     named explicitly, the path as given on the command line). It
     also matches a symlinked directory's name, pruning it silently
@@ -713,12 +787,13 @@ def _target_mode(path: str) -> int:
         return 0o666 & ~current_umask
 
 
-def write_checksum_file(path: str, lines: list[str]) -> None:
-    """Write checksum lines to *path*, atomically (temp file + os.replace).
+def write_text_file(path: str, text: str) -> None:
+    """Write *text* to *path*, atomically (temp file + os.replace).
 
     Raises OSError on failure; a failed write never leaves a partial
-    checksum file behind, so a stale or half-written file can never be
-    mistaken for a complete one.
+    file behind, so a stale or half-written file can never be
+    mistaken for a complete one. An existing file is overwritten,
+    keeping its mode (see _target_mode).
     """
     directory = os.path.dirname(os.path.abspath(path)) or "."
     fd, tmp_name = tempfile.mkstemp(prefix=".hash-checker-", dir=directory)
@@ -732,8 +807,7 @@ def write_checksum_file(path: str, lines: list[str]) -> None:
         with os.fdopen(
             fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n"
         ) as fh:
-            for line in lines:
-                fh.write(line + "\n")
+            fh.write(text)
         os.chmod(tmp_name, _target_mode(path))
         os.replace(tmp_name, path)
     except BaseException:
@@ -742,6 +816,87 @@ def write_checksum_file(path: str, lines: list[str]) -> None:
         except OSError:
             pass
         raise
+
+
+def write_checksum_file(path: str, lines: list[str]) -> None:
+    """Write checksum lines to *path*, atomically (see write_text_file)."""
+    write_text_file(path, "".join(line + "\n" for line in lines))
+
+
+def _output_write_problem(path: str) -> str | None:
+    """Why writing an output file to *path* would fail, or None.
+
+    Checked before any output is written when --generate and
+    --manifest-json are combined, so one bad path cannot leave the
+    other file freshly written by a run that then failed. Only the
+    statically knowable problems are covered (the path is a
+    directory, its parent directory does not exist); permission and
+    disk errors still surface from the write itself.
+    """
+    if os.path.isdir(path):
+        return "Is a directory"
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    if not os.path.isdir(parent):
+        return f"parent directory does not exist: {parent}"
+    return None
+
+
+def build_manifest(
+    entries: list[tuple[str, str, int]],
+    algo: str,
+    hmac_mode: bool = False,
+    digest_length: int = DEFAULT_DIGEST_LENGTH,
+) -> dict:
+    """Build the --manifest-json document for hashed *entries*.
+
+    *entries* is a list of (path, digest, size) in hashing order
+    (sorted by path). The document names the format and its version,
+    the algorithm, whether the digests are HMACs (never the key),
+    and the shake digest length (null for fixed-output algorithms),
+    then one {"path", "algorithm", "digest", "size"} object per
+    file. There is deliberately no timestamp: re-running over an
+    unchanged tree produces a byte-identical manifest, so manifests
+    can be diffed and committed.
+    """
+    return {
+        "format": "hash-checker-manifest",
+        "version": 1,
+        "generated_by": f"hash_checker {__version__}",
+        "algorithm": algo,
+        "hmac": hmac_mode,
+        "digest_length": (
+            digest_length if algo in SHAKE_ALGOS else None
+        ),
+        "count": len(entries),
+        "total_size": sum(size for _path, _digest, size in entries),
+        "files": [
+            {
+                "path": path,
+                "algorithm": algo,
+                "digest": digest,
+                "size": size,
+            }
+            for path, digest, size in entries
+        ],
+    }
+
+
+def manifest_json_text(
+    entries: list[tuple[str, str, int]],
+    algo: str,
+    hmac_mode: bool = False,
+    digest_length: int = DEFAULT_DIGEST_LENGTH,
+) -> str:
+    """Serialize build_manifest() as indented JSON text.
+
+    ensure_ascii keeps the output pure ASCII, hence valid JSON for
+    any parser: a filename holding bytes that are not valid UTF-8
+    is written as a "\\udcXX" escape, which Python's json.loads
+    reads back as the same surrogateescape string, so the original
+    filename bytes round-trip; other parsers still see valid JSON.
+    """
+    manifest = build_manifest(entries, algo, hmac_mode, digest_length)
+    return json.dumps(manifest, indent=2, ensure_ascii=True) + "\n"
 
 
 # One "<hex>  <path>" line: the digest, then the separator, then the
@@ -1153,14 +1308,16 @@ def build_parser() -> argparse.ArgumentParser:
         "DIFFERENT with the digests. Exits 0 when the digests match, "
         "1 when they differ. Only valid with exactly two PATH files "
         "(not directories); cannot be combined with --verify, "
-        "--verify-all, --generate, --check, or --exclude.",
+        "--verify-all, --generate, --manifest-json, --check, or "
+        "--exclude.",
     )
     parser.add_argument(
         "--progress",
         action="store_true",
         help="show a per-file progress bar on stderr while hashing "
         "(stdout stays clean); works in every mode that hashes "
-        "(plain, --verify, --verify-all, --compare, --generate, --check)",
+        "(plain, --verify, --verify-all, --compare, --generate, "
+        "--manifest-json, --check)",
     )
     parser.add_argument(
         "--version",
@@ -1176,7 +1333,29 @@ def build_parser() -> argparse.ArgumentParser:
         "printing them (one '<digest>  <path>' line per file, same "
         "escaping as stdout). The output file itself is never hashed, "
         "even when it sits inside a walked directory. Cannot be combined "
-        "with --verify; on any hashing error nothing is written.",
+        "with --verify; on any hashing error nothing is written. "
+        "Composes with --manifest-json PATH (both files are written "
+        "from the same hashing pass).",
+    )
+    parser.add_argument(
+        "--manifest-json",
+        metavar="PATH",
+        default=None,
+        help="write a JSON manifest of the hashed files to PATH instead "
+        "of printing checksum lines: an object naming the algorithm, "
+        "HMAC mode, and shake digest length, plus a 'files' list with "
+        "one {'path', 'algorithm', 'digest', 'size'} entry per file, "
+        "sorted by path, with no timestamp (re-runs over an unchanged "
+        "tree are byte-identical). PATH '-' prints the JSON on stdout "
+        "and nothing else there. The manifest file itself is never "
+        "hashed, even inside a walked directory; an existing manifest "
+        "is overwritten atomically, and on any hashing error nothing "
+        "is written or printed. Composes with --generate PATH, "
+        "--exclude, --min-size/--max-size, --follow-symlinks, --algo/"
+        "--digest-length, and HMAC mode (the key is never written, "
+        "only '\"hmac\": true'); cannot be combined with --verify, "
+        "--verify-all, --compare, --check, or '--generate' when PATH "
+        "is '-'.",
     )
     parser.add_argument(
         "--check",
@@ -1197,8 +1376,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip files matching this glob when walking directories "
         "(repeatable): the pattern matches the file name ('*.log') or "
         "the path relative to the walked directory ('sub/*.tmp'). "
-        "Excluded files are skipped silently. Cannot be combined with "
-        "--check or --verify; composes with --generate.",
+        "Matching is per path segment: '*' and '?' never cross '/', "
+        "so 'sub/*.tmp' does not match 'sub/deep/b.tmp'; a whole '**' "
+        "segment matches zero or more segments ('build/**' excludes "
+        "everything under build/, '**/*.tmp' any depth). Excluded "
+        "files are skipped silently. Cannot be combined with "
+        "--check or --verify; composes with --generate and "
+        "--manifest-json.",
     )
     parser.add_argument(
         "--min-size",
@@ -1206,7 +1390,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="only hash files of at least SIZE bytes (inclusive) when "
         "walking directories; also applies to files named explicitly, "
-        "like --exclude, and composes with --generate. SIZE is a byte "
+        "like --exclude, and composes with --generate and "
+        "--manifest-json. SIZE is a byte "
         "count, plain ('1024') or with a suffix: B, KB/MB/GB/TB/PB "
         "(decimal, powers of 1000) or KiB/MiB/GiB/TiB/PiB (binary, "
         "powers of 1024); a fraction like '1.5MB' is allowed if it "
@@ -1233,8 +1418,9 @@ def build_parser() -> argparse.ArgumentParser:
         "followed). A symlinked directory pointing at an ancestor is "
         "reported as a loop and pruned, a symlink to a FIFO/socket/"
         "device node is reported and never opened, and a broken "
-        "symlink is reported. Composes with --generate, --exclude and "
-        "--min-size/--max-size; cannot be combined with --check, "
+        "symlink is reported. Composes with --generate, "
+        "--manifest-json, --exclude and --min-size/--max-size; "
+        "cannot be combined with --check, "
         "--verify, --verify-all, or --compare.",
     )
     parser.add_argument(
@@ -1289,6 +1475,13 @@ def main(argv: list[str] | None = None) -> int:
         # An empty glob matches nothing, so --exclude '' used to be
         # silently ignored while the user believed files were skipped.
         print("error: --exclude pattern must not be empty", file=sys.stderr)
+        return 2
+    if args.manifest_json == "":
+        print(
+            "error: --manifest-json path must not be empty "
+            "(use '-' for stdout)",
+            file=sys.stderr,
+        )
         return 2
     try:
         min_size = (parse_size(args.min_size, "--min-size")
@@ -1404,6 +1597,12 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if args.manifest_json is not None:
+            print(
+                "error: --check and --manifest-json cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
         if args.files:
             print(
                 "error: --check takes no PATH arguments — the checksum "
@@ -1434,6 +1633,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.generate is not None:
             print(
                 "error: --compare and --generate cannot be combined",
+                file=sys.stderr,
+            )
+            return 2
+        if args.manifest_json is not None:
+            print(
+                "error: --compare and --manifest-json cannot be combined",
                 file=sys.stderr,
             )
             return 2
@@ -1476,6 +1681,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify_all is not None and args.generate is not None:
         print(
             "error: --verify-all and --generate cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify is not None and args.manifest_json is not None:
+        print(
+            "error: --verify and --manifest-json cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.verify_all is not None and args.manifest_json is not None:
+        print(
+            "error: --verify-all and --manifest-json cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.generate is not None and args.manifest_json == "-":
+        # The JSON owns stdout in that mode; --generate's summary
+        # line would land in the middle of it.
+        print(
+            "error: --generate cannot be combined with "
+            "--manifest-json - (the JSON owns stdout; give "
+            "--manifest-json a file path instead)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if (args.generate is not None and args.manifest_json is not None
+            and os.path.realpath(args.generate)
+            == os.path.realpath(args.manifest_json)):
+        print(
+            "error: --generate and --manifest-json name the same "
+            f"file ({args.generate}); they would overwrite each other",
             file=sys.stderr,
         )
         return 2
@@ -1657,27 +1897,35 @@ def main(argv: list[str] | None = None) -> int:
         min_size=min_size, max_size=max_size,
         follow_symlinks=args.follow_symlinks)
 
-    removed_output = False
+    # Output files (--generate, --manifest-json with a real path):
+    # never hash an output file itself — it would be a stale hash of
+    # the previous contents, or of a half-written file.
+    outputs: list[tuple[str, str, str]] = []  # (option, path, what)
     if args.generate is not None:
-        # Never hash the output file itself: it would be a stale hash
-        # of the previous contents, or of a half-written file.
-        out_abs = os.path.realpath(args.generate)
+        outputs.append(("--generate", args.generate, "checksum file"))
+    if args.manifest_json is not None and args.manifest_json != "-":
+        outputs.append(
+            ("--manifest-json", args.manifest_json, "manifest"))
+    removed_outputs: list[tuple[str, str, str]] = []
+    for output in outputs:
+        out_abs = os.path.realpath(output[1])
         kept = [p for p in files if os.path.realpath(p) != out_abs]
-        removed_output = len(kept) != len(files)
+        if len(kept) != len(files):
+            removed_outputs.append(output)
         files = kept
 
-    if removed_output and not files and not problems:
-        # The output file was the only thing to hash, so writing
-        # would replace it with an empty checksum file: "--generate
+    if removed_outputs and not files and not problems:
+        # An output file was the only thing to hash, so writing
+        # would replace it with an empty output: "--generate
         # a.txt a.txt" used to wipe a.txt and exit 0 reporting
         # "Wrote 0 checksum(s)". Refuse instead of destroying it.
-        # (An empty directory still writes an empty checksum file,
+        # (An empty directory still writes an empty output file,
         # and an output file inside a walked tree with other files
         # is still simply left out, as documented.)
+        option, out_path, what = removed_outputs[0]
         print(
-            f"error: --generate {args.generate} is the only file to "
-            "hash; refusing to overwrite it with an empty checksum "
-            "file",
+            f"error: {option} {out_path} is the only file to "
+            f"hash; refusing to overwrite it with an empty {what}",
             file=sys.stderr,
         )
         return 2
@@ -1712,8 +1960,16 @@ def main(argv: list[str] | None = None) -> int:
         had_error = True
 
     lines: list[str] = []
+    entries: list[tuple[str, str, int]] = []
     for path in files:
         try:
+            # The manifest records each file's size; stat it in the
+            # same breath as hashing so a vanished file is reported
+            # exactly like a hashing failure. getsize follows
+            # symlinks, so a followed symlink records its target's
+            # size — the size of the bytes actually hashed.
+            size = (os.path.getsize(path)
+                    if args.manifest_json is not None else 0)
             digest = compute_hash(path, args.algo, key, digest_length,
                                   progress=args.progress)
         except OSError as exc:
@@ -1725,21 +1981,64 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         lines.append(format_checksum_line(digest, path))
+        entries.append((path, digest, size))
 
-    if args.generate is not None:
-        # On any hashing error nothing is written: a partial checksum
-        # file would look complete to whoever checks against it.
+    if args.generate is not None or args.manifest_json is not None:
+        # On any hashing error nothing is written or printed: a
+        # partial checksum file or manifest would look complete to
+        # whoever checks against it.
         if had_error:
             return 2
-        try:
-            write_checksum_file(args.generate, lines)
-        except OSError as exc:
-            print(
-                f"error: --generate: cannot write {args.generate}: {exc}",
-                file=sys.stderr,
-            )
-            return 2
-        print(f"Wrote {len(lines)} checksum(s) to {args.generate} ({label})")
+        # Preflight every output before writing any of them, so a
+        # bad --manifest-json path cannot leave a fresh checksum
+        # file behind from a run that then failed (or vice versa).
+        for option, out_path, _what in outputs:
+            problem = _output_write_problem(out_path)
+            if problem is not None:
+                print(
+                    f"error: {option}: cannot write {out_path}: "
+                    f"{problem}",
+                    file=sys.stderr,
+                )
+                return 2
+        summaries: list[str] = []
+        if args.generate is not None:
+            try:
+                write_checksum_file(args.generate, lines)
+            except OSError as exc:
+                print(
+                    f"error: --generate: cannot write "
+                    f"{args.generate}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            summaries.append(
+                f"Wrote {len(lines)} checksum(s) to "
+                f"{args.generate} ({label})")
+        if args.manifest_json is not None:
+            text = manifest_json_text(
+                entries, args.algo, hmac_mode=key is not None,
+                digest_length=digest_length)
+            if args.manifest_json == "-":
+                # The JSON is the whole of stdout in this mode: no
+                # summary line, so it pipes straight into a parser.
+                sys.stdout.write(text)
+            else:
+                try:
+                    write_text_file(args.manifest_json, text)
+                except OSError as exc:
+                    print(
+                        f"error: --manifest-json: cannot write "
+                        f"{args.manifest_json}: {exc}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                noun = "entry" if len(entries) == 1 else "entries"
+                summaries.append(
+                    f"Wrote {len(entries)} manifest {noun} to "
+                    f"{args.manifest_json} ({label})")
+        for summary in summaries:
+            print(summary)
         return 0
 
     for line in lines:

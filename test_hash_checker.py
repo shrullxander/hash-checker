@@ -11,7 +11,8 @@ escaping (including carriage returns), the --exclude glob, the
 --min-size/--max-size size filters, the duplicate-path dedupe, the --generate checksum-file mode,
 the --check checksum-file mode, --verify-all (one file against several
 algorithms at once), --compare (two files by hash), --follow-symlinks
-(symlinks inside a walked tree), and the non-regular-file refusals.
+(symlinks inside a walked tree), --manifest-json (JSON manifest of the
+hashed files), and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -21,6 +22,7 @@ import contextlib
 import hashlib
 import hmac
 import io
+import json
 import os
 import shutil
 import stat
@@ -1731,8 +1733,8 @@ class FollowSymlinksTest(unittest.TestCase):
             self.assertIn("--follow-symlinks cannot be combined",
                           res.err)
 
-    def test_version_is_1_12_0(self):
-        self.assertEqual(hash_checker.__version__, "1.12.0")
+    def test_version_is_1_13_0(self):
+        self.assertEqual(hash_checker.__version__, "1.13.0")
 
 
 class OverlappingRootsFixTest(unittest.TestCase):
@@ -1775,6 +1777,291 @@ class OverlappingRootsFixTest(unittest.TestCase):
         self.assertEqual(size_filtered, 1)
         self.assertEqual(len(problems), 1)
         self.assertEqual(files, [])
+
+
+class ManifestJsonTest(unittest.TestCase):
+    """--manifest-json: JSON manifest instead of checksum lines."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def load(self, path: str) -> dict:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_manifest_file_recursive_sorted_entries(self):
+        a = self.write("tree/a.txt", b"abc")
+        b = self.write("tree/sub/b.bin", b"\x00\x01\x02\x03")
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", out,
+                       os.path.join(self.dir, "tree")])
+        self.assertEqual(res.code, 0, res.err)
+        # Summary only on stdout; no checksum lines.
+        self.assertEqual(
+            res.out,
+            f"Wrote 2 manifest entries to {out} (sha256)\n")
+        manifest = self.load(out)
+        self.assertEqual(manifest["format"], "hash-checker-manifest")
+        self.assertEqual(manifest["version"], 1)
+        self.assertEqual(
+            manifest["generated_by"],
+            f"hash_checker {hash_checker.__version__}")
+        self.assertEqual(manifest["algorithm"], "sha256")
+        self.assertIs(manifest["hmac"], False)
+        self.assertIsNone(manifest["digest_length"])
+        self.assertEqual(manifest["count"], 2)
+        self.assertEqual(manifest["total_size"], 7)
+        self.assertEqual(manifest["files"], [
+            {"path": a, "algorithm": "sha256",
+             "digest": hashlib.sha256(b"abc").hexdigest(), "size": 3},
+            {"path": b, "algorithm": "sha256",
+             "digest": hashlib.sha256(b"\x00\x01\x02\x03").hexdigest(),
+             "size": 4},
+        ])
+        # No timestamp: a re-run over the unchanged tree is identical.
+        first = Path(out).read_bytes()
+        res = run_cli(["--manifest-json", out,
+                       os.path.join(self.dir, "tree")])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(Path(out).read_bytes(), first)
+
+    def test_manifest_stdout_is_pure_json(self):
+        path = self.write("a.txt", b"abc")
+        res = run_cli(["--manifest-json", "-", path])
+        self.assertEqual(res.code, 0, res.err)
+        manifest = json.loads(res.out)  # nothing but JSON on stdout
+        self.assertEqual(manifest["count"], 1)
+        self.assertEqual(manifest["files"][0]["path"], path)
+        self.assertEqual(
+            manifest["files"][0]["digest"],
+            hashlib.sha256(b"abc").hexdigest())
+        self.assertEqual(res.err, "")
+
+    def test_manifest_composes_with_exclude_size_and_algo(self):
+        keep = self.write("tree/keep.txt", b"keep")
+        self.write("tree/skip.log", b"skip")
+        self.write("tree/tiny.txt", b"x")
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", out, "--algo", "sha512",
+                       "--exclude", "*.log", "--min-size", "2",
+                       os.path.join(self.dir, "tree")])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("(sha512)", res.out)
+        self.assertIn("1 file(s) skipped by size filter", res.err)
+        manifest = self.load(out)
+        self.assertEqual(manifest["algorithm"], "sha512")
+        self.assertEqual(
+            [entry["path"] for entry in manifest["files"]], [keep])
+        self.assertEqual(
+            manifest["files"][0]["digest"],
+            hashlib.sha512(b"keep").hexdigest())
+
+    def test_manifest_shake_and_hmac(self):
+        path = self.write("a.txt", b"abc")
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", out, "--algo", "shake_256",
+                       "--digest-length", "48", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("(shake_256-48)", res.out)
+        manifest = self.load(out)
+        self.assertEqual(manifest["algorithm"], "shake_256")
+        self.assertEqual(manifest["digest_length"], 48)
+        self.assertEqual(
+            manifest["files"][0]["digest"],
+            hashlib.shake_256(b"abc").hexdigest(48))
+
+        res = run_cli(["--manifest-json", out, "--hmac",
+                       "--key", "topsecret", path])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("(hmac-sha256)", res.out)
+        self.assertNotIn("topsecret", res.out)
+        self.assertNotIn("topsecret", Path(out).read_text("utf-8"))
+        manifest = self.load(out)
+        self.assertIs(manifest["hmac"], True)
+        self.assertEqual(
+            manifest["files"][0]["digest"],
+            hmac.new(b"topsecret", b"abc", hashlib.sha256).hexdigest())
+
+    def test_manifest_composes_with_generate(self):
+        a = self.write("tree/a.txt", b"abc")
+        sums = os.path.join(self.dir, "sums.txt")
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--generate", sums, "--manifest-json", out,
+                       os.path.join(self.dir, "tree")])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(f"Wrote 1 checksum(s) to {sums} (sha256)", res.out)
+        self.assertIn(f"Wrote 1 manifest entry to {out} (sha256)", res.out)
+        self.assertEqual(self.load(out)["files"][0]["path"], a)
+        res = run_cli(["--check", sums])
+        self.assertEqual(res.code, 0, res.err)
+        # Same file for both outputs, and '-' with --generate, refuse.
+        res = run_cli(["--generate", out, "--manifest-json", out, a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("same file", res.err)
+        res = run_cli(["--generate", sums, "--manifest-json", "-", a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--manifest-json -", res.err)
+        # A bad manifest path leaves no fresh checksum file behind.
+        bad = os.path.join(self.dir, "no-such-dir", "manifest.json")
+        fresh = os.path.join(self.dir, "fresh-sums.txt")
+        res = run_cli(["--generate", fresh, "--manifest-json", bad, a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot write", res.err)
+        self.assertFalse(os.path.exists(fresh))
+
+    def test_manifest_inside_walked_dir_and_only_input(self):
+        a = self.write("tree/a.txt", b"abc")
+        out = os.path.join(self.dir, "tree", "manifest.json")
+        self.write("tree/manifest.json", b"stale")
+        res = run_cli(["--manifest-json", out,
+                       os.path.join(self.dir, "tree")])
+        self.assertEqual(res.code, 0, res.err)
+        # The manifest itself is never hashed, even inside the tree.
+        self.assertEqual(
+            [entry["path"] for entry in self.load(out)["files"]], [a])
+        # As the only input it must refuse, not wipe the file.
+        res = run_cli(["--manifest-json", a, a])
+        self.assertEqual(res.code, 2)
+        self.assertIn("only file to hash", res.err)
+        self.assertEqual(Path(a).read_bytes(), b"abc")
+
+    def test_manifest_error_writes_nothing(self):
+        out = os.path.join(self.dir, "manifest.json")
+        Path(out).write_text("previous manifest\n", encoding="utf-8")
+        res = run_cli(["--manifest-json", out,
+                       os.path.join(self.dir, "nope.txt")])
+        self.assertEqual(res.code, 2)
+        self.assertIn("No such file", res.err)
+        self.assertEqual(
+            Path(out).read_text(encoding="utf-8"), "previous manifest\n")
+        # '-' prints no partial JSON on error either.
+        res = run_cli(["--manifest-json", "-",
+                       os.path.join(self.dir, "nope.txt")])
+        self.assertEqual(res.code, 2)
+        self.assertEqual(res.out, "")
+        # Empty path and missing parent are clean errors.
+        path = self.write("a.txt", b"abc")
+        res = run_cli(["--manifest-json", "", path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("must not be empty", res.err)
+        res = run_cli(["--manifest-json",
+                       os.path.join(self.dir, "no-dir", "m.json"), path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot write", res.err)
+
+    def test_manifest_empty_directory(self):
+        empty = os.path.join(self.dir, "empty")
+        os.makedirs(empty)
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", out, empty])
+        self.assertEqual(res.code, 0, res.err)
+        manifest = self.load(out)
+        self.assertEqual(manifest["count"], 0)
+        self.assertEqual(manifest["total_size"], 0)
+        self.assertEqual(manifest["files"], [])
+
+    def test_manifest_rejected_combinations(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        out = os.path.join(self.dir, "manifest.json")
+        for argv in (
+            ["--manifest-json", out, "--verify", digest, path],
+            ["--manifest-json", out, "--verify-all",
+             f"sha256:{digest}", path],
+            ["--manifest-json", out, "--compare", path, path],
+            ["--manifest-json", out, "--check", out],
+        ):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn("--manifest-json cannot be combined", res.err)
+            self.assertFalse(os.path.exists(out), argv)
+
+    def test_manifest_non_utf8_filename_roundtrips(self):
+        raw_dir = os.fsencode(self.dir)
+        fd = os.open(os.path.join(raw_dir, b"bad\xffname.txt"),
+                     os.O_CREAT | os.O_WRONLY)
+        os.write(fd, b"abc")
+        os.close(fd)
+        path = os.fsdecode(os.path.join(raw_dir, b"bad\xffname.txt"))
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", out, path])
+        self.assertEqual(res.code, 0, res.err)
+        # Pure-ASCII JSON text, and json.loads restores the exact
+        # surrogateescape path, hence the original filename bytes.
+        raw = Path(out).read_bytes()
+        raw.decode("ascii")
+        self.assertEqual(self.load(out)["files"][0]["path"], path)
+
+
+class ExcludeSegmentGlobFixTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def test_star_does_not_cross_slash(self):
+        # REGRESSION: _matches_exclude handed the whole relative
+        # path to fnmatch.fnmatch, whose "*" DOES cross "/" — so
+        # --exclude 'sub/*.tmp' also excluded sub/deep/b.tmp,
+        # contradicting the documented per-segment rule. Only
+        # sub/a.tmp may be excluded here.
+        self.write("sub/a.tmp", b"a")
+        deep = self.write("sub/deep/b.tmp", b"b")
+        top = self.write("top.tmp", b"t")
+        res = run_cli(["--exclude", "sub/*.tmp", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(deep, res.out)
+        self.assertIn(top, res.out)
+        self.assertNotIn("a.tmp", res.out)
+
+    def test_double_star_crosses_segments(self):
+        self.write("build/x.o", b"x")
+        self.write("build/sub/y.o", b"y")
+        keep = self.write("src/z.o", b"z")
+        self.write("src/deep/w.tmp", b"w")
+        top_tmp = self.write("top.tmp", b"t")
+        # build/** excludes at any depth under build/.
+        res = run_cli(["--exclude", "build/**", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(keep, res.out)
+        self.assertNotIn("x.o", res.out)
+        self.assertNotIn("y.o", res.out)
+        # **/*.tmp excludes .tmp at any depth, top level included
+        # ("**" matches zero segments there).
+        res = run_cli(["--exclude", "**/*.tmp", self.dir])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertNotIn("w.tmp", res.out)
+        self.assertNotIn(top_tmp, res.out)
+        # Unit-level: '?' and character classes stay in-segment too.
+        self.assertTrue(hash_checker._glob_match("sub/?.tmp", "sub/a.tmp"))
+        self.assertFalse(
+            hash_checker._glob_match("sub/?.tmp", "sub/deep/a.tmp"))
+        self.assertTrue(
+            hash_checker._glob_match("a/**/b.txt", "a/b.txt"))
+        self.assertTrue(
+            hash_checker._glob_match("a/**/b.txt", "a/x/y/b.txt"))
+        self.assertFalse(
+            hash_checker._glob_match("a/*/b.txt", "a/x/y/b.txt"))
 
 
 if __name__ == "__main__":

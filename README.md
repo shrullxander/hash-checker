@@ -4,7 +4,7 @@ A tiny, dependency-free CLI to compute and verify file checksums
 (`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`,
 `shake_128`, `shake_256`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
-Current version: v1.12.0.
+Current version: v1.13.0.
 
 ## Install
 
@@ -130,7 +130,7 @@ be combined with `--verify`, `--generate`, `--check`, or `--exclude`.
 Hashing a large file? `--progress` shows a per-file progress bar on
 stderr while hashing — stdout stays clean, so checksum lines remain
 pipeable. It works in every mode that hashes (plain, `--verify`,
-`--verify-all`, `--compare`, `--generate`, `--check`):
+`--verify-all`, `--compare`, `--generate`, `--manifest-json`, `--check`):
 
 ```bash
 python3 hash_checker.py --progress big.iso
@@ -194,18 +194,98 @@ on read here, so a filename containing one could never round-trip
 through `--generate`/`--check`. The output stays one line per file
 and `--check` keeps working for those names too.
 
+## JSON manifest
+
+`--manifest-json PATH` writes a JSON manifest of the hashed files
+instead of printing checksum lines — for scripts and other tools that
+would rather parse JSON than `sha256sum` output:
+
+```bash
+python3 hash_checker.py --manifest-json manifest.json photos/
+# Wrote 128 manifest entries to manifest.json (sha256)
+
+python3 hash_checker.py --manifest-json - photos/ | jq '.files[] | select(.size > 1000000)'
+python3 hash_checker.py --generate checksums.txt --manifest-json manifest.json photos/
+python3 hash_checker.py --manifest-json manifest.json --algo shake_256 --digest-length 48 src/
+python3 hash_checker.py --manifest-json manifest.json --hmac --key-file key.bin src/
+```
+
+The document names the format, algorithm, HMAC mode, and shake digest
+length, then one entry per file in the same sorted order as the
+checksum lines:
+
+```json
+{
+  "format": "hash-checker-manifest",
+  "version": 1,
+  "generated_by": "hash_checker 1.13.0",
+  "algorithm": "sha256",
+  "hmac": false,
+  "digest_length": null,
+  "count": 1,
+  "total_size": 3,
+  "files": [
+    {
+      "path": "photos/a.txt",
+      "algorithm": "sha256",
+      "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "size": 3
+    }
+  ]
+}
+```
+
+Rules, mirroring `--generate`:
+
+- `--manifest-json -` prints the JSON on stdout and **nothing else
+  there** (no summary line), so it pipes straight into a parser.
+- It composes with recursive hashing, `--exclude`,
+  `--min-size`/`--max-size`, `--follow-symlinks`, `--algo` /
+  `--digest-length`, HMAC mode, and `--generate PATH` (both files are
+  written from the same hashing pass). The one exception is
+  `--manifest-json -` with `--generate`, whose summary line would
+  corrupt the JSON — give the manifest a file path instead. Naming
+  the same file for both outputs is an error.
+- The manifest file itself is never hashed, even inside a walked
+  directory, and if it is the *only* input the run refuses (exit `2`)
+  instead of overwriting it with an empty manifest. An empty
+  directory produces a manifest with `"count": 0`.
+- An existing manifest is overwritten atomically (temp file + rename,
+  keeping its permissions; a new file honours the umask), and on any
+  hashing error nothing is written or printed — a partial manifest
+  would look complete to whoever reads it. Both output paths are
+  checked before either is written, so a bad manifest path cannot
+  leave a fresh checksum file behind from a failed run.
+- There is deliberately **no timestamp**: re-running over an unchanged
+  tree produces a byte-identical manifest, so manifests can be diffed
+  and committed.
+- In HMAC mode only `"hmac": true` is recorded — the key is never
+  written. For shake algorithms `"digest_length"` records the chosen
+  length (`null` for fixed-output algorithms).
+- The JSON text is pure ASCII, hence valid for any parser. A filename
+  holding bytes that are not valid UTF-8 is written as a `\udcXX`
+  escape, which Python's `json.loads` reads back as the exact original
+  filename; other parsers still see valid JSON.
+- It cannot be combined with `--verify`, `--verify-all`, `--compare`,
+  or `--check`, which hash exactly the files they name.
+
 Skip files while walking a directory with `--exclude PATTERN`
 (repeatable): the pattern matches the file name (`*.log`) or the path
-relative to the walked directory (`sub/*.tmp`). Excluded files are
+relative to the walked directory (`sub/*.tmp`). Matching is per path
+segment: `*` and `?` never cross `/`, so `sub/*.tmp` matches
+`sub/a.tmp` but not `sub/deep/b.tmp`; a whole `**` segment matches
+zero or more segments, so `build/**` excludes everything under
+`build/` at any depth and `**/*.tmp` excludes `.tmp` files at any
+depth (top level included). Excluded files are
 skipped silently — they are not reported as problems — and the option
 also applies to files named explicitly. It composes with `--generate`
-(the excluded files are simply not written to the checksum file) but
-cannot be combined with `--check` or `--verify`, which do not walk
+and `--manifest-json` (the excluded files are simply not written)
+but cannot be combined with `--check` or `--verify`, which do not walk
 directories. If every file is excluded, the run fails with a clean
 error instead of exiting 0 with no output:
 
 ```bash
-python3 hash_checker.py --exclude "*.log" --exclude "build/*" photos/
+python3 hash_checker.py --exclude "*.log" --exclude "build/**" photos/
 python3 hash_checker.py --generate checksums.txt --exclude "*.tmp" src/
 ```
 
@@ -217,7 +297,7 @@ Keep only files within a size range with `--min-size SIZE` /
 fraction like `1.5MB` is allowed when it lands on a whole number of
 bytes. Like `--exclude`, the filter also applies to files named
 explicitly (naming a file does not exempt it) and composes with
-`--generate` and `--exclude`; unlike `--exclude`, filtered-out
+`--generate`, `--manifest-json`, and `--exclude`; unlike `--exclude`, filtered-out
 files are **not** silent — the run reports how many were skipped on
 stderr, and if the filter removes every file the run fails with
 exit code `2` instead of printing nothing. `--min-size` larger than
@@ -244,7 +324,8 @@ symlinked directory pointing at one of its own ancestors is reported
 as a loop and pruned instead of walked forever; a symlink to a FIFO,
 socket, or device node is reported and never opened; a broken or
 self-looping symlink is reported cleanly. Following symlinks never
-hangs. The flag composes with `--generate`, `--exclude` (which can
+hangs. The flag composes with `--generate`, `--manifest-json`,
+`--exclude` (which can
 also prune a symlinked directory by name), and
 `--min-size`/`--max-size` (a followed symlink is judged by its
 target's size); it cannot be combined with `--check`, `--verify`,
