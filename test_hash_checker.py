@@ -12,7 +12,8 @@ escaping (including carriage returns), the --exclude glob, the
 the --check checksum-file mode, --verify-all (one file against several
 algorithms at once), --compare (two files by hash), --follow-symlinks
 (symlinks inside a walked tree), --manifest-json (JSON manifest of the
-hashed files), and the non-regular-file refusals.
+hashed files), --verify-manifest (verifying files against such a
+manifest), and the non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -31,6 +32,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -1733,8 +1735,8 @@ class FollowSymlinksTest(unittest.TestCase):
             self.assertIn("--follow-symlinks cannot be combined",
                           res.err)
 
-    def test_version_is_1_13_0(self):
-        self.assertEqual(hash_checker.__version__, "1.13.0")
+    def test_version_is_1_14_0(self):
+        self.assertEqual(hash_checker.__version__, "1.14.0")
 
 
 class OverlappingRootsFixTest(unittest.TestCase):
@@ -2062,6 +2064,308 @@ class ExcludeSegmentGlobFixTest(unittest.TestCase):
             hash_checker._glob_match("a/**/b.txt", "a/x/y/b.txt"))
         self.assertFalse(
             hash_checker._glob_match("a/*/b.txt", "a/x/y/b.txt"))
+
+
+class VerifyManifestTest(unittest.TestCase):
+    """--verify-manifest: verify files against a --manifest-json file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def make_manifest(self, *paths: str,
+                      extra: list[str] | None = None) -> str:
+        out = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", out, *(extra or []), *paths])
+        self.assertEqual(res.code, 0, res.err)
+        return out
+
+    def edit_manifest(self, path: str, mutate) -> str:
+        with open(path, encoding="utf-8") as fh:
+            document = json.load(fh)
+        mutate(document)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        return path
+
+    def test_roundtrip_all_ok(self):
+        a = self.write("tree/a.txt", b"abc")
+        b = self.write("tree/sub/b.txt", b"defg")
+        manifest = self.make_manifest(os.path.join(self.dir, "tree"))
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{a}: OK\n{b}: OK\n")
+        self.assertEqual(res.err, "")
+        # --progress composes, on stderr only.
+        res = run_cli(["--progress", "--verify-manifest", manifest])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(": OK", res.out)
+        self.assertIn("100.0%", res.err)
+
+    def test_tampered_and_missing_exit_1(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"def")
+        manifest = self.make_manifest(a, b)
+        with open(b, "wb") as fh:
+            fh.write(b"tampered")
+        os.unlink(a)
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(
+            res.out, f"{a}: FAILED open or read\n{b}: FAILED\n")
+        self.assertIn("1 computed checksum(s) did NOT match", res.err)
+        self.assertIn("1 listed file(s) could not be read", res.err)
+
+    def test_stdin_manifest(self):
+        path = self.write("a.txt", b"abc")
+        res = run_cli(["--manifest-json", "-", path])
+        self.assertEqual(res.code, 0, res.err)
+        fake_stdin = mock.Mock()
+        fake_stdin.buffer = io.BytesIO(res.out.encode("utf-8"))
+        with mock.patch.object(sys, "stdin", fake_stdin):
+            res = run_cli(["--verify-manifest", "-"])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{path}: OK\n")
+        # Malformed stdin is named as stdin, not as a file "-".
+        fake_stdin.buffer = io.BytesIO(b"not json")
+        with mock.patch.object(sys, "stdin", fake_stdin):
+            res = run_cli(["--verify-manifest", "-"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("stdin: malformed manifest", res.err)
+
+    def test_manifest_decides_algo_and_digest_length(self):
+        path = self.write("a.txt", b"abc")
+        # Shake: neither --algo nor --digest-length needs repeating,
+        # because the manifest records both.
+        manifest = self.make_manifest(
+            path, extra=["--algo", "shake_256", "--digest-length", "48"])
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{path}: OK\n")
+        # Repeating the manifest's own values is accepted...
+        res = run_cli(["--verify-manifest", manifest,
+                       "--algo", "shake_256", "--digest-length", "48"])
+        self.assertEqual(res.code, 0, res.err)
+        # ...but disagreeing with the manifest is a usage error,
+        # never a silent re-hash with the wrong parameters.
+        for argv in (
+            ["--verify-manifest", manifest, "--algo", "sha256"],
+            ["--verify-manifest", manifest, "--digest-length", "32"],
+            ["--verify-manifest", manifest, "--digest-length", "0"],
+        ):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertEqual(res.out, "", argv)
+        # --digest-length against a fixed-output manifest too.
+        manifest = self.make_manifest(path)
+        res = run_cli(["--verify-manifest", manifest,
+                       "--digest-length", "32"])
+        self.assertEqual(res.code, 2)
+        self.assertIn("--digest-length only applies", res.err)
+
+    def test_hmac_manifest_needs_its_key(self):
+        secret = "s3cr3t-UNIQUE-KEY-9f27"
+        path = self.write("a.txt", b"abc")
+        manifest = self.make_manifest(
+            path, extra=["--hmac", "--key", secret])
+        # No key: usage error naming the key sources, not a FAILED.
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 2)
+        self.assertIn('"hmac": true', res.err)
+        self.assertEqual(res.out, "")
+        # The right key verifies; the wrong key is a FAILED (exit 1).
+        res = run_cli(["--verify-manifest", manifest, "--key", secret])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertNotIn(secret, res.out + res.err)
+        res = run_cli(["--verify-manifest", manifest, "--key", "wrong"])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.out, f"{path}: FAILED\n")
+        # A key given for a plain manifest is a usage error, not a
+        # misleading all-FAILED run.
+        manifest = self.make_manifest(path)
+        res = run_cli(["--verify-manifest", manifest, "--key", secret])
+        self.assertEqual(res.code, 2)
+        self.assertIn('"hmac": false', res.err)
+        self.assertNotIn(secret, res.out + res.err)
+
+    def test_malformed_manifests_exit_2(self):
+        path = self.write("a.txt", b"abc")
+        cases = []
+
+        def case(name, mutate):
+            manifest = self.make_manifest(path)
+            self.edit_manifest(manifest, mutate)
+            cases.append((name, manifest))
+
+        case("wrong format",
+             lambda d: d.update(format="something-else"))
+        case("unsupported version", lambda d: d.update(version=2))
+        case("unknown algorithm",
+             lambda d: (d.update(algorithm="sha999"),
+                        d["files"][0].update(algorithm="sha999")))
+        case("hmac not bool", lambda d: d.update(hmac="yes"))
+        case("digest_length on fixed algo",
+             lambda d: d.update(digest_length=32))
+        case("files not a list", lambda d: d.update(files={}))
+        case("count disagrees", lambda d: d.update(count=5))
+        case("total_size disagrees", lambda d: d.update(total_size=99))
+        case("entry algorithm disagrees",
+             lambda d: d["files"][0].update(algorithm="md5"))
+        case("entry without path",
+             lambda d: d["files"][0].pop("path"))
+        case("entry digest wrong length",
+             lambda d: d["files"][0].update(digest="ab12"))
+        case("entry digest not hex",
+             lambda d: d["files"][0].update(digest="z" * 64))
+        case("entry size negative",
+             lambda d: (d["files"][0].update(size=-1),
+                        d.update(total_size=-1)))
+        for name, manifest in cases:
+            res = run_cli(["--verify-manifest", manifest])
+            self.assertEqual(res.code, 2, name)
+            self.assertIn("malformed manifest", res.err, name)
+            self.assertEqual(res.out, "", name)
+        # Not JSON at all, and JSON that is not an object.
+        for name, text in (("invalid json", "not json"),
+                           ("top-level list", "[]")):
+            manifest = self.write("bad.json", text.encode())
+            res = run_cli(["--verify-manifest", manifest])
+            self.assertEqual(res.code, 2, name)
+            self.assertIn("malformed manifest", res.err, name)
+
+    def test_size_mismatch_is_failed_and_uppercase_digest_ok(self):
+        path = self.write("a.txt", b"abc")
+        manifest = self.make_manifest(path)
+        # Digest correct but recorded size wrong: the file is not
+        # what the manifest describes, so FAILED, exit 1.
+        self.edit_manifest(
+            manifest, lambda d: (d["files"][0].update(size=4),
+                                 d.update(total_size=4)))
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.out, f"{path}: FAILED\n")
+        # An uppercase digest (hand-edited manifest) still verifies,
+        # like --check's case-insensitive hex.
+        manifest = self.make_manifest(path)
+        self.edit_manifest(
+            manifest,
+            lambda d: d["files"][0].update(
+                digest=d["files"][0]["digest"].upper()))
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{path}: OK\n")
+
+    def test_empty_manifest_and_missing_manifest(self):
+        empty = os.path.join(self.dir, "empty")
+        os.makedirs(empty)
+        manifest = self.make_manifest(empty)
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, "")
+        res = run_cli(["--verify-manifest",
+                       os.path.join(self.dir, "nope.json")])
+        self.assertEqual(res.code, 2)
+        self.assertIn("cannot read", res.err)
+        res = run_cli(["--verify-manifest", ""])
+        self.assertEqual(res.code, 2)
+        self.assertIn("must not be empty", res.err)
+        res = run_cli(["--verify-manifest", self.dir])
+        self.assertEqual(res.code, 2)
+        self.assertIn("Is a directory", res.err)
+
+    def test_manifest_fifo_is_refused_fast(self):
+        fifo = os.path.join(self.dir, "pipe")
+        os.mkfifo(fifo)
+        proc = subprocess.run(
+            [sys.executable, hash_checker.__file__,
+             "--verify-manifest", fifo],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(b"Not a regular file", proc.stderr)
+
+    def test_rejected_combinations(self):
+        path = self.write("a.txt", b"abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        manifest = self.make_manifest(path)
+        out = os.path.join(self.dir, "out.txt")
+        for argv in (
+            ["--verify-manifest", manifest, "--check", manifest],
+            ["--verify-manifest", manifest, "--verify", digest],
+            ["--verify-manifest", manifest,
+             "--verify-all", f"sha256:{digest}"],
+            ["--verify-manifest", manifest, "--compare"],
+            ["--verify-manifest", manifest, "--generate", out],
+            ["--verify-manifest", manifest, "--manifest-json", out],
+            ["--verify-manifest", manifest, "--exclude", "*.log"],
+            ["--verify-manifest", manifest, "--min-size", "1"],
+            ["--verify-manifest", manifest, "--follow-symlinks"],
+        ):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn(
+                "--verify-manifest cannot be combined", res.err, argv)
+            self.assertEqual(res.out, "", argv)
+        self.assertFalse(os.path.exists(out))
+        res = run_cli(["--verify-manifest", manifest, path])
+        self.assertEqual(res.code, 2)
+        self.assertIn("takes no PATH arguments", res.err)
+
+    def test_non_utf8_filename_roundtrips(self):
+        raw_dir = os.fsencode(self.dir)
+        fd = os.open(os.path.join(raw_dir, b"bad\xffname.txt"),
+                     os.O_CREAT | os.O_WRONLY)
+        os.write(fd, b"abc")
+        os.close(fd)
+        path = os.fsdecode(os.path.join(raw_dir, b"bad\xffname.txt"))
+        manifest = self.make_manifest(path)
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertEqual(res.out, f"{path}: OK\n")
+
+
+class NonRegularOutputFixTest(unittest.TestCase):
+    """--generate / --manifest-json must not replace a non-regular file.
+
+    REGRESSION: both outputs are written by atomic temp-file +
+    os.replace with no regularity check on the target, so naming
+    an existing FIFO, socket, or device node replaced that node
+    with a regular file and reported success ("--generate
+    /dev/null FILE" destroyed /dev/null where permissions
+    allowed). The target is now refused up front, like every
+    other non-regular path this tool is handed.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_generate_and_manifest_refuse_fifo_target(self):
+        path = os.path.join(self.dir, "a.txt")
+        Path(path).write_bytes(b"abc")
+        fifo = os.path.join(self.dir, "pipe")
+        os.mkfifo(fifo)
+        for argv in (["--generate", fifo, path],
+                     ["--manifest-json", fifo, path]):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertIn("Not a regular file", res.err, argv)
+            self.assertEqual(res.out, "", argv)
+            # The FIFO is still a FIFO, not a replaced regular file.
+            self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode), argv)
 
 
 if __name__ == "__main__":

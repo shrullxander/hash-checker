@@ -4,7 +4,7 @@ A tiny, dependency-free CLI to compute and verify file checksums
 (`sha256`, `sha512`, `blake2b`, `md5`, `sha1`, `sha3_256`, `sha3_512`,
 `shake_128`, `shake_256`) — and, with `--hmac`, keyed HMAC digests using
 the same algorithms. Python 3.10+, standard library only, works offline.
-Current version: v1.13.0.
+Current version: v1.14.0.
 
 ## Install
 
@@ -130,7 +130,8 @@ be combined with `--verify`, `--generate`, `--check`, or `--exclude`.
 Hashing a large file? `--progress` shows a per-file progress bar on
 stderr while hashing — stdout stays clean, so checksum lines remain
 pipeable. It works in every mode that hashes (plain, `--verify`,
-`--verify-all`, `--compare`, `--generate`, `--manifest-json`, `--check`):
+`--verify-all`, `--compare`, `--generate`, `--manifest-json`,
+`--verify-manifest`, `--check`):
 
 ```bash
 python3 hash_checker.py --progress big.iso
@@ -218,7 +219,7 @@ checksum lines:
 {
   "format": "hash-checker-manifest",
   "version": 1,
-  "generated_by": "hash_checker 1.13.0",
+  "generated_by": "hash_checker 1.14.0",
   "algorithm": "sha256",
   "hmac": false,
   "digest_length": null,
@@ -251,8 +252,11 @@ Rules, mirroring `--generate`:
   instead of overwriting it with an empty manifest. An empty
   directory produces a manifest with `"count": 0`.
 - An existing manifest is overwritten atomically (temp file + rename,
-  keeping its permissions; a new file honours the umask), and on any
-  hashing error nothing is written or printed — a partial manifest
+  keeping its permissions; a new file honours the umask), and naming
+  an existing FIFO, socket, or device node as the target (for
+  `--manifest-json` or `--generate`) is refused instead of replacing
+  that node with a regular file. On any hashing error nothing is
+  written or printed — a partial manifest
   would look complete to whoever reads it. Both output paths are
   checked before either is written, so a bad manifest path cannot
   leave a fresh checksum file behind from a failed run.
@@ -267,7 +271,55 @@ Rules, mirroring `--generate`:
   escape, which Python's `json.loads` reads back as the exact original
   filename; other parsers still see valid JSON.
 - It cannot be combined with `--verify`, `--verify-all`, `--compare`,
-  or `--check`, which hash exactly the files they name.
+  `--verify-manifest`, or `--check`, which hash exactly the files
+  they name.
+
+Verify a manifest back with `--verify-manifest PATH` — every listed
+file is re-hashed and reported exactly like `--check`, with paths
+resolved relative to the current directory. `-` reads the manifest
+from stdin, so a manifest pipes straight from producer to verifier:
+
+```bash
+python3 hash_checker.py --verify-manifest manifest.json
+# photos/a.jpg: OK
+# photos/b.jpg: FAILED
+# hash_checker: WARNING: 1 computed checksum(s) did NOT match
+
+python3 hash_checker.py --manifest-json - photos/ | python3 hash_checker.py --verify-manifest -
+python3 hash_checker.py --verify-manifest manifest.json --key-file key.bin   # HMAC manifest
+```
+
+Rules:
+
+- **The manifest is authoritative.** Its `algorithm`, shake
+  `digest_length`, and `hmac` flag decide how files are re-hashed,
+  so `--algo` and `--digest-length` do not need repeating. Giving
+  one that disagrees with the manifest is a usage error (exit `2`),
+  never a silent re-hash with the wrong parameters.
+- An `"hmac": true` manifest needs its key (`--key`, `--key-file`,
+  or `--key-env`; the key itself is never in the manifest) — no key
+  is a usage error, the wrong key is a `FAILED` per file. Giving a
+  key for a plain (`"hmac": false`) manifest is a usage error too.
+- Exit code `0` when every entry matches, `1` when any entry is
+  `FAILED` or `FAILED open or read`. A recorded `size` that no
+  longer matches also counts as `FAILED`. An empty `files` list
+  verifies nothing and exits `0`, like an empty checksum file.
+- A **malformed manifest is rejected whole** with exit `2` before
+  anything is verified — invalid JSON, a wrong `format`, an
+  unsupported `version`, an unknown algorithm, a digest of the
+  wrong length, or `count`/`total_size` disagreeing with the
+  entries. (Unlike `--check`, which tolerates a bad line and
+  verifies the rest: a JSON document either is the manifest it
+  claims to be or it is not.) Unknown extra keys are ignored, so a
+  newer manifest stays readable, and an uppercase digest still
+  verifies. The manifest file itself must be a regular file — a
+  FIFO or device node is refused instead of hanging; pipe it via
+  `-` instead.
+- It cannot be combined with `--verify`, `--verify-all`,
+  `--compare`, `--generate`, `--manifest-json`, `--check`,
+  `--exclude`, `--min-size`/`--max-size`, `--follow-symlinks`, or
+  file arguments — the manifest is its argument. `--progress`
+  composes, as in every hashing mode.
 
 Skip files while walking a directory with `--exclude PATTERN`
 (repeatable): the pattern matches the file name (`*.log`) or the path
@@ -414,9 +466,9 @@ Exit codes:
 
 | Code | Meaning |
 | ---- | ------- |
-| `0`  | success, or hash **MATCH** in `--verify` mode, or every algorithm **MATCH** in `--verify-all` mode, or all checksums **OK** in `--check` mode, or files **IDENTICAL** in `--compare` mode |
-| `1`  | hash **MISMATCH** in `--verify` mode, or any algorithm **MISMATCH** in `--verify-all` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode, or files **DIFFERENT** in `--compare` mode |
-| `2`  | usage error, missing/unreadable file, invalid `--verify` value, or a skipped entry while walking a directory |
+| `0`  | success, or hash **MATCH** in `--verify` mode, or every algorithm **MATCH** in `--verify-all` mode, or all checksums **OK** in `--check` mode, or every manifest entry **OK** in `--verify-manifest` mode, or files **IDENTICAL** in `--compare` mode |
+| `1`  | hash **MISMATCH** in `--verify` mode, or any algorithm **MISMATCH** in `--verify-all` mode, or a checksum **FAILED**, a listed file unreadable, or an improperly formatted line in `--check` mode, or a manifest entry **FAILED** or unreadable in `--verify-manifest` mode, or files **DIFFERENT** in `--compare` mode |
+| `2`  | usage error, missing/unreadable file, invalid `--verify` value, a skipped entry while walking a directory, or a malformed/unreadable manifest in `--verify-manifest` mode |
 
 ## Honest limits
 

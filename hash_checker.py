@@ -27,6 +27,8 @@ Usage:
     python hash_checker.py --manifest-json manifest.json DIR
     python hash_checker.py --manifest-json - FILE [FILE ...]   # JSON on stdout
     python hash_checker.py --generate checksums.txt --manifest-json manifest.json DIR
+    python hash_checker.py --verify-manifest manifest.json
+    python hash_checker.py --manifest-json - DIR | python hash_checker.py --verify-manifest -
     python hash_checker.py --check checksums.txt
     python hash_checker.py --check checksums.txt --algo sha512
     python hash_checker.py --exclude "*.tmp" --exclude "build/**" DIR
@@ -50,7 +52,7 @@ pairs name their own algorithms, so --algo does not gate it there.
 --progress shows a per-file progress bar on stderr while hashing
 (stdout stays clean, so checksum lines remain pipeable). It works in
 every mode that hashes: plain, --verify, --verify-all, --compare,
---generate, --manifest-json, and --check.
+--generate, --manifest-json, --verify-manifest, and --check.
 
 --manifest-json PATH writes a JSON manifest of the hashed files
 instead of printing checksum lines: a top-level object naming the
@@ -72,6 +74,29 @@ overwritten atomically (temp file + rename, normal permissions),
 and on any hashing error nothing is written or printed. It cannot
 be combined with --verify, --verify-all, --compare, or --check,
 which hash exactly the files they name.
+
+--verify-manifest PATH reads a manifest --manifest-json wrote back
+("-" reads it from stdin, so "--manifest-json - DIR" pipes straight
+into it) and verifies every listed file, printing "<path>: OK" /
+"<path>: FAILED" / "<path>: FAILED open or read" per file, exactly
+like --check; paths are resolved relative to the current directory.
+The manifest is authoritative: its "algorithm", shake
+"digest_length", and "hmac" flag decide how files are re-hashed, so
+neither --algo nor --digest-length needs repeating — giving one that
+disagrees with the manifest is a usage error (exit 2), as is giving
+an HMAC key for a plain manifest, or no key for an "hmac": true
+manifest (the key itself is never in the manifest). A recorded
+"size" that no longer matches also counts as FAILED. Unlike
+--check's line-by-line tolerance, a malformed manifest (invalid
+JSON, wrong "format", unsupported "version", unknown algorithm, a
+digest of the wrong length, "count"/"total_size" disagreeing with
+the entries, ...) is rejected whole with exit 2 before anything is
+verified: a JSON document is either the manifest it claims to be or
+it is not. An empty "files" list verifies nothing and exits 0, like
+an empty checksum file. It cannot be combined with --verify,
+--verify-all, --compare, --generate, --manifest-json, --check,
+--exclude, --min-size/--max-size, --follow-symlinks, or PATH
+arguments — the manifest is its argument.
 
 --compare hashes two files with the same algorithm (and the same key
 in HMAC mode) and reports IDENTICAL or DIFFERENT with the digests;
@@ -157,13 +182,15 @@ resolved relative to the current directory, like GNU sha256sum.
 
 Exit codes:
     0  success / hash MATCH (verify mode) / every algorithm MATCH
-       (--verify-all) / all checksums OK (--check) / files
-       IDENTICAL (--compare)
+       (--verify-all) / all checksums OK (--check) / every manifest
+       entry OK (--verify-manifest) / files IDENTICAL (--compare)
     1  hash MISMATCH (verify mode) / any algorithm MISMATCH
        (--verify-all) / a checksum FAILED, a listed file
        could not be read, or a line was improperly formatted (--check)
-       / files DIFFERENT (--compare)
-    2  usage error, missing file, unreadable file, or skipped entry
+       / a manifest entry FAILED or could not be read
+       (--verify-manifest) / files DIFFERENT (--compare)
+    2  usage error, missing file, unreadable file, skipped entry,
+       or a malformed / unreadable manifest (--verify-manifest)
 """
 
 from __future__ import annotations
@@ -201,7 +228,7 @@ DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -830,11 +857,26 @@ def _output_write_problem(path: str) -> str | None:
     --manifest-json are combined, so one bad path cannot leave the
     other file freshly written by a run that then failed. Only the
     statically knowable problems are covered (the path is a
-    directory, its parent directory does not exist); permission and
-    disk errors still surface from the write itself.
+    directory or another non-regular file, its parent directory
+    does not exist); permission and disk errors still surface from
+    the write itself.
     """
     if os.path.isdir(path):
         return "Is a directory"
+    try:
+        mode = os.stat(path).st_mode  # follows symlinks
+    except OSError:
+        mode = None  # does not exist yet: the normal case
+    if mode is not None and not stat.S_ISREG(mode):
+        # The write is an atomic temp-file + os.replace, so naming
+        # an existing FIFO, socket, or device node used to replace
+        # that node with a regular file — "--generate /dev/null
+        # FILE" destroyed /dev/null (where permissions allowed)
+        # and reported success. Refuse, like every other path this
+        # tool opens. A symlink to a regular file is fine (the link
+        # itself is replaced); a symlink to a non-regular file is
+        # refused too, since the user named that target.
+        return "Not a regular file (FIFO, socket, or device node)"
     parent = os.path.dirname(os.path.abspath(path)) or "."
     if not os.path.isdir(parent):
         return f"parent directory does not exist: {parent}"
@@ -897,6 +939,279 @@ def manifest_json_text(
     """
     manifest = build_manifest(entries, algo, hmac_mode, digest_length)
     return json.dumps(manifest, indent=2, ensure_ascii=True) + "\n"
+
+
+class ManifestError(ValueError):
+    """Raised when a --verify-manifest document cannot be used.
+
+    Covers an unreadable or non-regular manifest file and every
+    way the JSON can fail to be a hash-checker manifest (invalid
+    JSON, wrong format, unsupported version, unknown algorithm,
+    inconsistent entries). The message is user-facing and never
+    contains an HMAC key; the caller reports it and exits 2.
+    """
+
+
+def _is_manifest_int(value: object) -> bool:
+    """True for a JSON integer (bool is an int subclass: exclude it)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def load_manifest(
+    path: str,
+) -> tuple[str, bool, int, list[tuple[str, str, int | None]]]:
+    """Read and validate the manifest at *path* ("-" means stdin).
+
+    Returns (algorithm, hmac_mode, digest_length, entries), where
+    entries is a list of (path, digest, size-or-None) in manifest
+    order, digests normalised to lowercase. Raises ManifestError
+    with a user-facing message on any problem; nothing is verified
+    from a manifest that fails validation.
+
+    The core schema --manifest-json writes is required ("format",
+    "version", "algorithm", "hmac", "files", plus "digest_length"
+    for the shake algorithms); "count" and "total_size" are
+    checked against the entries when present, an entry's
+    "algorithm" must agree with the top level when present, and
+    unknown extra keys are ignored so a newer manifest stays
+    readable. A recorded "size" is optional per entry.
+    """
+    display = "stdin" if path == "-" else path
+    if path == "-":
+        buffer = getattr(sys.stdin, "buffer", None)
+        try:
+            raw = (buffer.read() if buffer is not None
+                   else sys.stdin.read().encode(
+                       "utf-8", errors="surrogateescape"))
+        except OSError as exc:
+            raise ManifestError(
+                f"cannot read manifest from stdin: {exc}") from exc
+    else:
+        try:
+            # Only a regular file is ever read as a manifest, the
+            # same guard --check has: opening a FIFO would block
+            # until a writer appeared and /dev/zero would feed
+            # bytes forever. "-" above is the way to pipe one in.
+            mode = os.stat(path).st_mode  # follows symlinks
+        except OSError as exc:
+            raise ManifestError(
+                f"cannot read {path}: {exc}") from exc
+        if stat.S_ISDIR(mode):
+            raise ManifestError(f"{path}: Is a directory")
+        if not stat.S_ISREG(mode):
+            raise ManifestError(
+                f"{path}: Not a regular file "
+                "(FIFO, socket, or device node)")
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise ManifestError(
+                f"cannot read {path}: {exc}") from exc
+    try:
+        # surrogateescape mirrors manifest_json_text: a "\udcXX"
+        # escape in the JSON reads back as the exact filename
+        # string, and hand-written UTF-8 paths decode normally.
+        document = json.loads(raw.decode("utf-8", errors="surrogateescape"))
+    except json.JSONDecodeError as exc:
+        raise ManifestError(
+            f"{display}: malformed manifest: invalid JSON "
+            f"({exc.msg} at line {exc.lineno} column {exc.colno})"
+        ) from exc
+
+    def malformed(reason: str) -> ManifestError:
+        return ManifestError(f"{display}: malformed manifest: {reason}")
+
+    if not isinstance(document, dict):
+        raise malformed("top level must be a JSON object")
+    if document.get("format") != "hash-checker-manifest":
+        raise malformed(
+            f"\"format\" is {document.get('format')!r}, expected "
+            "'hash-checker-manifest'")
+    version = document.get("version")
+    if not _is_manifest_int(version) or version != 1:
+        raise malformed(
+            f"unsupported \"version\" {version!r} (expected 1)")
+    algo = document.get("algorithm")
+    if algo not in SUPPORTED_ALGOS:
+        raise malformed(
+            f"unknown algorithm {algo!r} "
+            f"(supported: {', '.join(SUPPORTED_ALGOS)})")
+    hmac_mode = document.get("hmac")
+    if not isinstance(hmac_mode, bool):
+        raise malformed("\"hmac\" must be true or false")
+    digest_length = document.get("digest_length")
+    if algo in SHAKE_ALGOS:
+        if (not _is_manifest_int(digest_length)
+                or not 1 <= digest_length <= MAX_DIGEST_LENGTH):
+            raise malformed(
+                f"\"digest_length\" must be an integer between 1 and "
+                f"{MAX_DIGEST_LENGTH} for {algo}, not "
+                f"{digest_length!r}")
+    elif digest_length is not None:
+        raise malformed(
+            f"\"digest_length\" must be null for {algo} (a "
+            f"fixed-output algorithm), not {digest_length!r}")
+    else:
+        digest_length = DEFAULT_DIGEST_LENGTH
+    files = document.get("files")
+    if not isinstance(files, list):
+        raise malformed("\"files\" must be a list")
+    count = document.get("count")
+    if count is not None and (
+            not _is_manifest_int(count) or count != len(files)):
+        raise malformed(
+            f"\"count\" is {count!r} but \"files\" has "
+            f"{len(files)} entr{'y' if len(files) == 1 else 'ies'}")
+
+    expected_len = expected_hex_length(algo, digest_length)
+    entries: list[tuple[str, str, int | None]] = []
+    for index, entry in enumerate(files, start=1):
+        where = f"\"files\" entry {index}"
+        if not isinstance(entry, dict):
+            raise malformed(f"{where} must be a JSON object")
+        entry_algo = entry.get("algorithm", algo)
+        if entry_algo != algo:
+            raise malformed(
+                f"{where} has algorithm {entry_algo!r}, expected "
+                f"the manifest algorithm {algo!r}")
+        file_path = entry.get("path")
+        if not isinstance(file_path, str) or not file_path:
+            raise malformed(f"{where} has no non-empty \"path\"")
+        digest = entry.get("digest")
+        if not isinstance(digest, str):
+            raise malformed(f"{where} has no \"digest\"")
+        digest = digest.strip().lower()
+        if (len(digest) != expected_len
+                or not all(c in "0123456789abcdef" for c in digest)):
+            raise malformed(
+                f"{where} digest is not {expected_len} hex chars "
+                f"as {algo} produces")
+        size = entry.get("size")
+        if size is not None and (
+                not _is_manifest_int(size) or size < 0):
+            raise malformed(
+                f"{where} \"size\" must be a non-negative integer, "
+                f"not {size!r}")
+        entries.append((file_path, digest, size))
+    total_size = document.get("total_size")
+    if total_size is not None:
+        if not _is_manifest_int(total_size) or total_size < 0:
+            raise malformed(
+                f"\"total_size\" must be a non-negative integer, "
+                f"not {total_size!r}")
+        if any(size is None for _p, _d, size in entries):
+            raise malformed(
+                "\"total_size\" is present but an entry has no "
+                "\"size\" to check it against")
+        if total_size != sum(size for _p, _d, size in entries
+                             if size is not None):
+            raise malformed(
+                f"\"total_size\" is {total_size} but the entry "
+                "sizes do not add up to it")
+    return algo, hmac_mode, digest_length, entries
+
+
+def verify_manifest(
+    path: str,
+    key: bytes | None = None,
+    cli_algo: str | None = None,
+    cli_digest_length: int | None = None,
+    progress: bool = False,
+) -> int:
+    """Verify every entry of the manifest at *path* ("-" = stdin).
+
+    Prints "<path>: OK" / "<path>: FAILED" / "<path>: FAILED open
+    or read" per listed file on stdout (paths resolved relative to
+    the current directory, like --check) and returns 0 when every
+    entry matched, 1 when any entry failed or could not be read,
+    2 when the manifest itself is unreadable or malformed, or the
+    command line disagrees with it. The manifest decides the
+    algorithm, shake digest length, and HMAC mode; *cli_algo* /
+    *cli_digest_length* are only accepted when they repeat what
+    the manifest already says, a key is required exactly when the
+    manifest says "hmac": true, and a recorded size that no longer
+    matches counts as FAILED even if the digest were to match.
+    """
+    try:
+        algo, hmac_mode, digest_length, entries = load_manifest(path)
+    except ManifestError as exc:
+        print(f"error: --verify-manifest: {exc}", file=sys.stderr)
+        return 2
+    if cli_algo is not None and cli_algo != algo:
+        print(
+            f"error: --algo {cli_algo} does not match the manifest "
+            f"algorithm {algo}; the manifest decides how its files "
+            "are verified (drop --algo, or repeat the manifest's)",
+            file=sys.stderr,
+        )
+        return 2
+    if cli_digest_length is not None:
+        if algo not in SHAKE_ALGOS:
+            print(
+                "error: --digest-length only applies to shake_128 / "
+                f"shake_256, but the manifest algorithm is {algo}",
+                file=sys.stderr,
+            )
+            return 2
+        if cli_digest_length != digest_length:
+            print(
+                f"error: --digest-length {cli_digest_length} does "
+                f"not match the manifest digest_length "
+                f"{digest_length}; the manifest decides how its "
+                "files are verified (drop --digest-length, or "
+                "repeat the manifest's)",
+                file=sys.stderr,
+            )
+            return 2
+    if hmac_mode and key is None:
+        print(
+            "error: --verify-manifest: the manifest was made in "
+            "HMAC mode (\"hmac\": true) but no key was given; give "
+            "the key with --key, --key-file, or --key-env (the key "
+            "itself is never in the manifest)",
+            file=sys.stderr,
+        )
+        return 2
+    if not hmac_mode and key is not None:
+        print(
+            "error: --verify-manifest: the manifest was not made "
+            "in HMAC mode (\"hmac\": false) but a key was given; "
+            "drop --hmac/--key/--key-file/--key-env, or verify an "
+            "HMAC manifest with its key",
+            file=sys.stderr,
+        )
+        return 2
+    failed = missing = 0
+    for file_path, digest, size in entries:
+        try:
+            actual_size = (os.path.getsize(file_path)
+                           if size is not None else None)
+            actual = compute_hash(file_path, algo, key, digest_length,
+                                  progress=progress)
+        except OSError:
+            print(f"{file_path}: FAILED open or read")
+            missing += 1
+            continue
+        if (hmac.compare_digest(actual, digest)
+                and (size is None or actual_size == size)):
+            print(f"{file_path}: OK")
+        else:
+            print(f"{file_path}: FAILED")
+            failed += 1
+    if failed:
+        print(
+            f"hash_checker: WARNING: {failed} computed checksum(s) "
+            "did NOT match",
+            file=sys.stderr,
+        )
+    if missing:
+        print(
+            f"hash_checker: WARNING: {missing} listed file(s) could "
+            "not be read",
+            file=sys.stderr,
+        )
+    return 1 if (failed or missing) else 0
 
 
 # One "<hex>  <path>" line: the digest, then the separator, then the
@@ -1254,13 +1569,19 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="one or more files or directories to hash; directories are "
         "walked recursively and every regular file under them is hashed "
-        "(sorted by path). Not used with --check.",
+        "(sorted by path). Not used with --check or --verify-manifest.",
     )
     parser.add_argument(
         "--algo",
         choices=SUPPORTED_ALGOS,
-        default="sha256",
-        help="hash algorithm (default: sha256). sha512, blake2b and "
+        # None (not "sha256") so --verify-manifest can tell an
+        # explicit --algo from the default: the manifest's own
+        # algorithm is authoritative there, and an explicit --algo
+        # must repeat it. main() resolves None to sha256 elsewhere.
+        default=None,
+        help="hash algorithm (default: sha256; with "
+        "--verify-manifest the manifest's algorithm is used unless "
+        "--algo repeats it). sha512, blake2b and "
         "sha3_512 produce 128-hex-char digests; sha3_256 produces a "
         "64-hex-char digest like sha256; md5/sha1 are offered only "
         "because publishers still ship those checksums. shake_128 and "
@@ -1275,7 +1596,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="digest length in bytes for --algo shake_128 / shake_256 "
         "(default: 32; allowed 1-1024). Only valid with a shake "
         "algorithm; --verify and --check expect the same value the "
-        "digest was made with.",
+        "digest was made with. With --verify-manifest the length "
+        "recorded in the manifest is used unless --digest-length "
+        "repeats it.",
     )
     parser.add_argument(
         "--verify",
@@ -1301,6 +1624,27 @@ def build_parser() -> argparse.ArgumentParser:
         "pairs use --digest-length.",
     )
     parser.add_argument(
+        "--verify-manifest",
+        metavar="PATH",
+        default=None,
+        help="read a JSON manifest (the kind --manifest-json writes) "
+        "and verify every listed file, printing '<path>: OK' / "
+        "'<path>: FAILED' per file like --check; paths are resolved "
+        "relative to the current directory. PATH '-' reads the "
+        "manifest from stdin, so '--manifest-json - DIR' pipes "
+        "straight into it. The manifest's algorithm, shake "
+        "digest_length, and hmac flag decide how files are "
+        "re-hashed: --algo/--digest-length need not be repeated "
+        "(giving a different value is an error), an '\"hmac\": true' "
+        "manifest needs its key via --key/--key-file/--key-env, and "
+        "a key given for a plain manifest is an error. A malformed "
+        "manifest is rejected whole (exit 2) before anything is "
+        "verified. Cannot be combined with --verify, --verify-all, "
+        "--compare, --generate, --manifest-json, --check, "
+        "--exclude, --min-size/--max-size, --follow-symlinks, or "
+        "PATH arguments.",
+    )
+    parser.add_argument(
         "--compare",
         action="store_true",
         help="compare the two PATH files by hash: hash both with --algo "
@@ -1317,7 +1661,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="show a per-file progress bar on stderr while hashing "
         "(stdout stays clean); works in every mode that hashes "
         "(plain, --verify, --verify-all, --compare, --generate, "
-        "--manifest-json, --check)",
+        "--manifest-json, --verify-manifest, --check)",
     )
     parser.add_argument(
         "--version",
@@ -1354,8 +1698,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--exclude, --min-size/--max-size, --follow-symlinks, --algo/"
         "--digest-length, and HMAC mode (the key is never written, "
         "only '\"hmac\": true'); cannot be combined with --verify, "
-        "--verify-all, --compare, --check, or '--generate' when PATH "
-        "is '-'.",
+        "--verify-all, --verify-manifest, --compare, --check, or "
+        "'--generate' when PATH is '-'. Verify a manifest back "
+        "with --verify-manifest.",
     )
     parser.add_argument(
         "--check",
@@ -1483,6 +1828,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.verify_manifest == "":
+        print(
+            "error: --verify-manifest path must not be empty "
+            "(use '-' for stdin)",
+            file=sys.stderr,
+        )
+        return 2
     try:
         min_size = (parse_size(args.min_size, "--min-size")
                     if args.min_size is not None else None)
@@ -1513,7 +1865,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    label = f"hmac-{args.algo}" if key is not None else args.algo
+    if args.verify_manifest is None and args.algo is None:
+        # --algo defaults to None only so --verify-manifest can
+        # distinguish "not given" (use the manifest's algorithm)
+        # from an explicit value that must agree with it.
+        args.algo = "sha256"
+    label = (
+        (f"hmac-{args.algo}" if key is not None else args.algo)
+        if args.algo is not None else ""
+    )
 
     # --digest-length only means something for the shake algorithms,
     # whose output length is chosen, not fixed. Reject it for the
@@ -1526,7 +1886,8 @@ def main(argv: list[str] | None = None) -> int:
     # shake check for that mode happens in the --verify-all branch,
     # after the pairs are known.
     if args.digest_length is not None:
-        if args.verify_all is None and args.algo not in SHAKE_ALGOS:
+        if (args.verify_all is None and args.verify_manifest is None
+                and args.algo not in SHAKE_ALGOS):
             print(
                 "error: --digest-length only applies to --algo shake_128 / "
                 "shake_256",
@@ -1547,6 +1908,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.algo in SHAKE_ALGOS:
         label += f"-{digest_length}"
+
+    if args.verify_manifest is not None:
+        # --verify-manifest hashes exactly the files the manifest
+        # names, so every walking / writing / other-verifying mode
+        # is rejected up front, mirroring the --check guards. The
+        # manifest itself decides algorithm, digest length, and
+        # HMAC mode; verify_manifest() rejects a --algo,
+        # --digest-length, or key that disagrees with it.
+        for option, given in (
+            ("--check", args.check is not None),
+            ("--verify", args.verify is not None),
+            ("--verify-all", args.verify_all is not None),
+            ("--compare", args.compare),
+            ("--generate", args.generate is not None),
+            ("--manifest-json", args.manifest_json is not None),
+            ("--exclude", bool(args.exclude)),
+            ("--min-size/--max-size", size_filter),
+            ("--follow-symlinks", args.follow_symlinks),
+        ):
+            if given:
+                print(
+                    f"error: --verify-manifest cannot be combined "
+                    f"with {option}",
+                    file=sys.stderr,
+                )
+                return 2
+        if args.files:
+            print(
+                "error: --verify-manifest takes no PATH arguments "
+                "— the manifest is its argument",
+                file=sys.stderr,
+            )
+            return 2
+        return verify_manifest(
+            args.verify_manifest, key, cli_algo=args.algo,
+            cli_digest_length=args.digest_length,
+            progress=args.progress)
 
     if args.check is not None:
         if args.follow_symlinks:
