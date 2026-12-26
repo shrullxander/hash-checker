@@ -29,6 +29,8 @@ Usage:
     python hash_checker.py --generate checksums.txt --manifest-json manifest.json DIR
     python hash_checker.py --verify-manifest manifest.json
     python hash_checker.py --manifest-json - DIR | python hash_checker.py --verify-manifest -
+    python hash_checker.py --diff-manifest old.json new.json
+    python hash_checker.py --manifest-json - DIR | python hash_checker.py --diff-manifest old.json -
     python hash_checker.py --check checksums.txt
     python hash_checker.py --check checksums.txt --algo sha512
     python hash_checker.py --exclude "*.tmp" --exclude "build/**" DIR
@@ -97,6 +99,31 @@ an empty checksum file. It cannot be combined with --verify,
 --verify-all, --compare, --generate, --manifest-json, --check,
 --exclude, --min-size/--max-size, --follow-symlinks, or PATH
 arguments — the manifest is its argument.
+
+--diff-manifest OLD NEW compares two manifests --manifest-json
+wrote, without hashing anything: entries only in NEW are
+"added", only in OLD are "removed", entries in both whose digest
+(or recorded size) differs are "changed", and the rest are
+"unchanged", each group sorted by path, with a summary line. One
+side may be "-" to read that manifest from stdin (not both). Both
+manifests are validated exactly as strictly as --verify-manifest
+validates one — a malformed manifest on either side is exit 2
+before anything is compared. A difference in the manifests
+themselves (algorithm, shake digest_length, or the hmac flag) is
+reported and counts as a difference, and a shared path then
+counts as changed even if the digest text happened to match,
+because digests from different algorithms / keys / lengths are
+not comparable; "generated_by" is ignored, so a manifest written
+by a newer version still diffs clean against an older one. Exit
+0 when there are no differences, 1 when there are, 2 on a
+malformed/unreadable manifest or a usage error. It cannot be
+combined with any other mode or option that hashes, walks, or
+writes (--verify, --verify-all, --compare, --generate,
+--manifest-json, --verify-manifest, --check, --exclude,
+--min-size/--max-size, --follow-symlinks, --algo,
+--digest-length, HMAC key options, --progress, or PATH
+arguments) — the two manifests are its arguments, and they
+already record their algorithm and HMAC mode.
 
 --compare hashes two files with the same algorithm (and the same key
 in HMAC mode) and reports IDENTICAL or DIFFERENT with the digests;
@@ -184,13 +211,16 @@ Exit codes:
     0  success / hash MATCH (verify mode) / every algorithm MATCH
        (--verify-all) / all checksums OK (--check) / every manifest
        entry OK (--verify-manifest) / files IDENTICAL (--compare)
+       / manifests identical (--diff-manifest)
     1  hash MISMATCH (verify mode) / any algorithm MISMATCH
        (--verify-all) / a checksum FAILED, a listed file
        could not be read, or a line was improperly formatted (--check)
        / a manifest entry FAILED or could not be read
        (--verify-manifest) / files DIFFERENT (--compare)
+       / manifests differ (--diff-manifest)
     2  usage error, missing file, unreadable file, skipped entry,
-       or a malformed / unreadable manifest (--verify-manifest)
+       or a malformed / unreadable manifest (--verify-manifest,
+       --diff-manifest)
 """
 
 from __future__ import annotations
@@ -228,7 +258,7 @@ DEFAULT_DIGEST_LENGTH = 32  # bytes; same hex length as sha256
 MAX_DIGEST_LENGTH = 1024  # bytes; a longer "digest" is not a digest
 CHUNK_SIZE = 1024 * 1024  # 1 MiB: stream large files instead of loading them
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 
 def expected_hex_length(algo: str, digest_length: int = DEFAULT_DIGEST_LENGTH) -> int:
@@ -974,7 +1004,12 @@ def load_manifest(
     checked against the entries when present, an entry's
     "algorithm" must agree with the top level when present, and
     unknown extra keys are ignored so a newer manifest stays
-    readable. A recorded "size" is optional per entry.
+    readable. A recorded "size" is optional per entry. A path may
+    appear only once: --manifest-json never writes a duplicate
+    (collect_files dedupes), and a hand-written manifest listing
+    one path twice — worst case with two different digests, so
+    --verify-manifest printed both "a.txt: OK" and "a.txt:
+    FAILED" for the same file — is malformed, not two opinions.
     """
     display = "stdin" if path == "-" else path
     if path == "-":
@@ -1066,6 +1101,7 @@ def load_manifest(
 
     expected_len = expected_hex_length(algo, digest_length)
     entries: list[tuple[str, str, int | None]] = []
+    seen_paths: set[str] = set()
     for index, entry in enumerate(files, start=1):
         where = f"\"files\" entry {index}"
         if not isinstance(entry, dict):
@@ -1078,6 +1114,11 @@ def load_manifest(
         file_path = entry.get("path")
         if not isinstance(file_path, str) or not file_path:
             raise malformed(f"{where} has no non-empty \"path\"")
+        if file_path in seen_paths:
+            raise malformed(
+                f"{where} duplicates the path {file_path!r}; "
+                "a manifest lists each path once")
+        seen_paths.add(file_path)
         digest = entry.get("digest")
         if not isinstance(digest, str):
             raise malformed(f"{where} has no \"digest\"")
@@ -1212,6 +1253,117 @@ def verify_manifest(
             file=sys.stderr,
         )
     return 1 if (failed or missing) else 0
+
+
+def _manifest_label(algo: str, hmac_mode: bool,
+                    digest_length: int) -> str:
+    """Short label for a manifest's digest kind, e.g. "hmac-sha256"
+    or "shake_256-48" — the same label style --compare prints."""
+    label = f"hmac-{algo}" if hmac_mode else algo
+    if algo in SHAKE_ALGOS:
+        label += f"-{digest_length}"
+    return label
+
+
+def diff_manifests(old_path: str, new_path: str) -> int:
+    """Compare two manifests; print added/removed/changed/unchanged.
+
+    Both sides are read and validated with load_manifest() — the
+    same strict schema --verify-manifest enforces — so a malformed
+    or unreadable manifest on either side returns 2 before
+    anything is compared ("-" reads that side from stdin; main()
+    rejects "-" for both). Nothing is hashed: the recorded
+    digests are compared as recorded.
+
+    Entries only in the new manifest are "added", only in the old
+    are "removed", entries in both whose digest or recorded size
+    differs are "changed" (with both digests/sizes shown), and
+    the rest are "unchanged"; each group is sorted by path and a
+    summary line ends the report. A size recorded on one side
+    only also counts as changed — the manifests do not record the
+    same thing about that file. If the manifests themselves
+    differ in algorithm, shake digest_length, or the hmac flag,
+    that is reported first and counts as a difference, and every
+    shared path counts as changed even if its digest text happens
+    to match: digests from different algorithms, keys, or lengths
+    are not comparable, so calling them unchanged would be a lie.
+    "generated_by" (and the derived "count"/"total_size") are not
+    compared, so re-generating an unchanged tree with a newer
+    version diffs clean. Returns 0 when there are no differences,
+    1 when there are, 2 when a manifest cannot be used.
+    """
+    try:
+        old_algo, old_hmac, old_length, old_entries = load_manifest(
+            old_path)
+        new_algo, new_hmac, new_length, new_entries = load_manifest(
+            new_path)
+    except ManifestError as exc:
+        print(f"error: --diff-manifest: {exc}", file=sys.stderr)
+        return 2
+    old_by_path = {path: (digest, size)
+                   for path, digest, size in old_entries}
+    new_by_path = {path: (digest, size)
+                   for path, digest, size in new_entries}
+
+    metadata_diffs: list[str] = []
+    if old_algo != new_algo:
+        metadata_diffs.append(
+            f"algorithm: {old_algo} -> {new_algo}")
+    if old_hmac != new_hmac:
+        metadata_diffs.append(
+            "hmac: {} -> {}".format(
+                "true" if old_hmac else "false",
+                "true" if new_hmac else "false"))
+    # digest_length is only meaningful for shake; load_manifest
+    # already forces it to the default for fixed-output algorithms,
+    # and an algorithm change is reported above, so comparing the
+    # lengths directly never double-reports a shake->fixed change
+    # whose recorded length equals the default — but a shake
+    # manifest at length 48 against sha256 would report both, so
+    # only compare lengths when both sides are shake.
+    if (old_algo in SHAKE_ALGOS and new_algo in SHAKE_ALGOS
+            and old_length != new_length):
+        metadata_diffs.append(
+            f"digest_length: {old_length} -> {new_length}")
+    comparable = not metadata_diffs
+
+    added = sorted(new_by_path.keys() - old_by_path.keys())
+    removed = sorted(old_by_path.keys() - new_by_path.keys())
+    changed: list[str] = []
+    unchanged: list[str] = []
+    for path in sorted(old_by_path.keys() & new_by_path.keys()):
+        if comparable and old_by_path[path] == new_by_path[path]:
+            unchanged.append(path)
+        else:
+            changed.append(path)
+
+    def size_text(size: int | None) -> str:
+        return "size not recorded" if size is None else f"{size} bytes"
+
+    for diff in metadata_diffs:
+        print(diff)
+    for path in added:
+        digest, size = new_by_path[path]
+        print(f"added: {path} ({size_text(size)})")
+    for path in removed:
+        digest, size = old_by_path[path]
+        print(f"removed: {path} ({size_text(size)})")
+    old_label = _manifest_label(old_algo, old_hmac, old_length)
+    new_label = _manifest_label(new_algo, new_hmac, new_length)
+    for path in changed:
+        old_digest, old_size = old_by_path[path]
+        new_digest, new_size = new_by_path[path]
+        print(f"changed: {path}")
+        print(f"  old: {old_label}:{old_digest} ({size_text(old_size)})")
+        print(f"  new: {new_label}:{new_digest} ({size_text(new_size)})")
+    for path in unchanged:
+        print(f"unchanged: {path}")
+    print(f"summary: {len(added)} added, {len(removed)} removed, "
+          f"{len(changed)} changed, {len(unchanged)} unchanged")
+    if metadata_diffs or added or removed or changed:
+        return 1
+    print("manifests are identical")
+    return 0
 
 
 # One "<hex>  <path>" line: the digest, then the separator, then the
@@ -1641,8 +1793,32 @@ def build_parser() -> argparse.ArgumentParser:
         "manifest is rejected whole (exit 2) before anything is "
         "verified. Cannot be combined with --verify, --verify-all, "
         "--compare, --generate, --manifest-json, --check, "
-        "--exclude, --min-size/--max-size, --follow-symlinks, or "
-        "PATH arguments.",
+        "--exclude, --min-size/--max-size, --follow-symlinks, "
+        "--diff-manifest, or PATH arguments.",
+    )
+    parser.add_argument(
+        "--diff-manifest",
+        metavar=("OLD", "NEW"),
+        nargs=2,
+        default=None,
+        help="compare two JSON manifests (the kind --manifest-json "
+        "writes) without hashing anything: print 'added:', "
+        "'removed:', 'changed:' (with both digests and sizes), and "
+        "'unchanged:' entries sorted by path, plus a summary. One "
+        "side may be '-' to read that manifest from stdin (not "
+        "both), so '--manifest-json - DIR' pipes straight into it. "
+        "Both manifests are validated as strictly as "
+        "--verify-manifest validates one (a malformed manifest is "
+        "exit 2); a difference in algorithm, shake digest_length, "
+        "or hmac mode is reported and counts as a difference, with "
+        "shared paths counting as changed. Exits 0 when the "
+        "manifests are identical, 1 when they differ, 2 on a "
+        "malformed/unreadable manifest. Cannot be combined with "
+        "--verify, --verify-all, --compare, --generate, "
+        "--manifest-json, --verify-manifest, --check, --exclude, "
+        "--min-size/--max-size, --follow-symlinks, --algo, "
+        "--digest-length, HMAC key options, --progress, or PATH "
+        "arguments.",
     )
     parser.add_argument(
         "--compare",
@@ -1835,6 +2011,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.diff_manifest is not None and "" in args.diff_manifest:
+        print(
+            "error: --diff-manifest paths must not be empty "
+            "(use '-' for stdin)",
+            file=sys.stderr,
+        )
+        return 2
     try:
         min_size = (parse_size(args.min_size, "--min-size")
                     if args.min_size is not None else None)
@@ -1865,10 +2048,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.verify_manifest is None and args.algo is None:
+    if (args.verify_manifest is None and args.diff_manifest is None
+            and args.algo is None):
         # --algo defaults to None only so --verify-manifest can
         # distinguish "not given" (use the manifest's algorithm)
-        # from an explicit value that must agree with it.
+        # from an explicit value that must agree with it, and so
+        # --diff-manifest can reject an explicit --algo outright
+        # (the two manifests record their own algorithms).
         args.algo = "sha256"
     label = (
         (f"hmac-{args.algo}" if key is not None else args.algo)
@@ -1887,6 +2073,7 @@ def main(argv: list[str] | None = None) -> int:
     # after the pairs are known.
     if args.digest_length is not None:
         if (args.verify_all is None and args.verify_manifest is None
+                and args.diff_manifest is None
                 and args.algo not in SHAKE_ALGOS):
             print(
                 "error: --digest-length only applies to --algo shake_128 / "
@@ -1908,6 +2095,61 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.algo in SHAKE_ALGOS:
         label += f"-{digest_length}"
+
+    if args.diff_manifest is not None:
+        # --diff-manifest only reads the two manifests it names:
+        # it hashes, walks, and writes nothing, and the manifests
+        # record their own algorithm / digest length / HMAC mode,
+        # so every other mode and hashing option is rejected up
+        # front instead of being silently ignored.
+        for option, given in (
+            ("--check", args.check is not None),
+            ("--verify", args.verify is not None),
+            ("--verify-all", args.verify_all is not None),
+            ("--compare", args.compare),
+            ("--generate", args.generate is not None),
+            ("--manifest-json", args.manifest_json is not None),
+            ("--verify-manifest", args.verify_manifest is not None),
+            ("--exclude", bool(args.exclude)),
+            ("--min-size/--max-size", size_filter),
+            ("--follow-symlinks", args.follow_symlinks),
+            ("--algo", args.algo is not None),
+            ("--digest-length", args.digest_length is not None),
+            ("--progress", args.progress),
+        ):
+            if given:
+                print(
+                    f"error: --diff-manifest cannot be combined "
+                    f"with {option}",
+                    file=sys.stderr,
+                )
+                return 2
+        if args.hmac or key is not None:
+            print(
+                "error: --diff-manifest cannot be combined with "
+                "--hmac/--key/--key-file/--key-env (the manifests "
+                "record whether their digests are HMACs; diffing "
+                "needs no key)",
+                file=sys.stderr,
+            )
+            return 2
+        if args.files:
+            print(
+                "error: --diff-manifest takes no PATH arguments "
+                "— the two manifests are its arguments",
+                file=sys.stderr,
+            )
+            return 2
+        old_manifest, new_manifest = args.diff_manifest
+        if old_manifest == "-" and new_manifest == "-":
+            print(
+                "error: --diff-manifest cannot read both "
+                "manifests from stdin ('-' may be given for at "
+                "most one side)",
+                file=sys.stderr,
+            )
+            return 2
+        return diff_manifests(old_manifest, new_manifest)
 
     if args.verify_manifest is not None:
         # --verify-manifest hashes exactly the files the manifest

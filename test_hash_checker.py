@@ -13,7 +13,8 @@ the --check checksum-file mode, --verify-all (one file against several
 algorithms at once), --compare (two files by hash), --follow-symlinks
 (symlinks inside a walked tree), --manifest-json (JSON manifest of the
 hashed files), --verify-manifest (verifying files against such a
-manifest), and the non-regular-file refusals.
+manifest), --diff-manifest (comparing two such manifests), and the
+non-regular-file refusals.
 The HMAC key must never appear in stdout or stderr.
 """
 
@@ -1735,8 +1736,8 @@ class FollowSymlinksTest(unittest.TestCase):
             self.assertIn("--follow-symlinks cannot be combined",
                           res.err)
 
-    def test_version_is_1_14_0(self):
-        self.assertEqual(hash_checker.__version__, "1.14.0")
+    def test_version_is_1_15_0(self):
+        self.assertEqual(hash_checker.__version__, "1.15.0")
 
 
 class OverlappingRootsFixTest(unittest.TestCase):
@@ -2366,6 +2367,281 @@ class NonRegularOutputFixTest(unittest.TestCase):
             self.assertEqual(res.out, "", argv)
             # The FIFO is still a FIFO, not a replaced regular file.
             self.assertTrue(stat.S_ISFIFO(os.stat(fifo).st_mode), argv)
+
+
+class DiffManifestTest(unittest.TestCase):
+    """--diff-manifest: compare two --manifest-json documents."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name: str, data: bytes) -> str:
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def make_manifest(self, name: str, *paths: str,
+                      extra: list[str] | None = None) -> str:
+        out = os.path.join(self.dir, name)
+        res = run_cli(["--manifest-json", out, *(extra or []), *paths])
+        self.assertEqual(res.code, 0, res.err)
+        return out
+
+    def edit_manifest(self, path: str, mutate) -> str:
+        with open(path, encoding="utf-8") as fh:
+            document = json.load(fh)
+        mutate(document)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        return path
+
+    def test_added_removed_changed_unchanged(self):
+        a = self.write("a.txt", b"abc")
+        b = self.write("b.txt", b"def")
+        c = self.write("c.txt", b"ghi")
+        old = self.make_manifest("old.json", a, b, c)
+        self.write("b.txt", b"defg")
+        d = self.write("d.txt", b"new")
+        new = self.make_manifest("new.json", a, b, d)
+        res = run_cli(["--diff-manifest", old, new])
+        self.assertEqual(res.code, 1)
+        self.assertEqual(res.err, "")
+        lines = res.out.splitlines()
+        self.assertEqual(lines[0], f"added: {d} (3 bytes)")
+        self.assertEqual(lines[1], f"removed: {c} (3 bytes)")
+        self.assertEqual(lines[2], f"changed: {b}")
+        self.assertIn("old: sha256:", lines[3])
+        self.assertIn("(3 bytes)", lines[3])
+        self.assertIn("new: sha256:", lines[4])
+        self.assertIn("(4 bytes)", lines[4])
+        self.assertEqual(lines[5], f"unchanged: {a}")
+        self.assertEqual(
+            lines[6],
+            "summary: 1 added, 1 removed, 1 changed, 1 unchanged")
+        # The reverse diff swaps added/removed.
+        res = run_cli(["--diff-manifest", new, old])
+        self.assertEqual(res.code, 1)
+        self.assertIn(f"added: {c} (3 bytes)", res.out)
+        self.assertIn(f"removed: {d} (3 bytes)", res.out)
+
+    def test_identical_manifests_exit_0(self):
+        a = self.write("a.txt", b"abc")
+        old = self.make_manifest("old.json", a)
+        new = self.make_manifest("new.json", a)
+        # generated_by is not compared: a manifest from another
+        # version of the tool still diffs clean.
+        self.edit_manifest(
+            new, lambda doc: doc.update(
+                generated_by="hash_checker 0.0.1"))
+        res = run_cli(["--diff-manifest", old, new])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn(f"unchanged: {a}", res.out)
+        self.assertIn(
+            "summary: 0 added, 0 removed, 0 changed, 1 unchanged",
+            res.out)
+        self.assertIn("manifests are identical", res.out)
+        # Empty manifests are identical too.
+        empty_dir = os.path.join(self.dir, "empty")
+        os.makedirs(empty_dir)
+        empty_old = self.make_manifest("empty-old.json", empty_dir)
+        empty_new = self.make_manifest("empty-new.json", empty_dir)
+        res = run_cli(["--diff-manifest", empty_old, empty_new])
+        self.assertEqual(res.code, 0, res.err)
+        self.assertIn("manifests are identical", res.out)
+
+    def test_stdin_for_one_side_only(self):
+        a = self.write("a.txt", b"abc")
+        old = self.make_manifest("old.json", a)
+        res = run_cli(["--manifest-json", "-", a])
+        self.assertEqual(res.code, 0, res.err)
+        for argv in (["--diff-manifest", old, "-"],
+                     ["--diff-manifest", "-", old]):
+            fake_stdin = mock.Mock()
+            fake_stdin.buffer = io.BytesIO(res.out.encode("utf-8"))
+            with mock.patch.object(sys, "stdin", fake_stdin):
+                diff = run_cli(argv)
+            self.assertEqual(diff.code, 0, argv)
+            self.assertIn("manifests are identical", diff.out)
+        # Both sides from stdin cannot work: exit 2, not a
+        # malformed-manifest error from the second (empty) read.
+        diff = run_cli(["--diff-manifest", "-", "-"])
+        self.assertEqual(diff.code, 2)
+        self.assertIn("both", diff.err)
+        self.assertEqual(diff.out, "")
+
+    def test_malformed_or_missing_manifest_exit_2(self):
+        a = self.write("a.txt", b"abc")
+        old = self.make_manifest("old.json", a)
+        bad = self.write("bad.json", b"not json")
+        for argv in (["--diff-manifest", old, bad],
+                     ["--diff-manifest", bad, old],
+                     ["--diff-manifest", old,
+                      os.path.join(self.dir, "missing.json")],
+                     ["--diff-manifest", "", old],
+                     ["--diff-manifest", old, ""]):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertEqual(res.out, "", argv)
+        # A schema violation (wrong digest length) is rejected
+        # whole, exactly as --verify-manifest rejects it.
+        wrong = self.make_manifest("wrong.json", a)
+        self.edit_manifest(
+            wrong,
+            lambda doc: doc["files"][0].update(digest="abcd"))
+        res = run_cli(["--diff-manifest", old, wrong])
+        self.assertEqual(res.code, 2)
+        self.assertIn("malformed manifest", res.err)
+
+    def test_algorithm_hmac_and_shake_length_differences(self):
+        a = self.write("a.txt", b"abc")
+        sha = self.make_manifest("sha.json", a)
+        # Different algorithm: reported, shared path changed,
+        # exit 1 — even though the file itself never changed.
+        md5 = self.make_manifest("md5.json", a, extra=["--algo", "md5"])
+        res = run_cli(["--diff-manifest", sha, md5])
+        self.assertEqual(res.code, 1)
+        self.assertIn("algorithm: sha256 -> md5", res.out)
+        self.assertIn(f"changed: {a}", res.out)
+        self.assertIn("old: sha256:", res.out)
+        self.assertIn("new: md5:", res.out)
+        self.assertNotIn("unchanged:", res.out)
+        # HMAC vs plain, same algorithm: the digests are not
+        # comparable, so the shared path counts as changed.
+        hmac_manifest = self.make_manifest(
+            "hmac.json", a, extra=["--hmac", "--key", "secret"])
+        res = run_cli(["--diff-manifest", sha, hmac_manifest])
+        self.assertEqual(res.code, 1)
+        self.assertIn("hmac: false -> true", res.out)
+        self.assertIn(f"changed: {a}", res.out)
+        self.assertIn("new: hmac-sha256:", res.out)
+        self.assertNotIn("secret", res.out + res.err)
+        # Two HMAC manifests of the same tree diff clean with no
+        # key given — diffing never needs the key.
+        hmac_again = self.make_manifest(
+            "hmac2.json", a, extra=["--hmac", "--key", "secret"])
+        res = run_cli(["--diff-manifest", hmac_manifest, hmac_again])
+        self.assertEqual(res.code, 0, res.err)
+        # Shake digest_length difference.
+        shake32 = self.make_manifest(
+            "shake32.json", a,
+            extra=["--algo", "shake_256", "--digest-length", "32"])
+        shake48 = self.make_manifest(
+            "shake48.json", a,
+            extra=["--algo", "shake_256", "--digest-length", "48"])
+        res = run_cli(["--diff-manifest", shake32, shake48])
+        self.assertEqual(res.code, 1)
+        self.assertIn("digest_length: 32 -> 48", res.out)
+        self.assertIn("old: shake_256-32:", res.out)
+        self.assertIn("new: shake_256-48:", res.out)
+
+    def test_size_only_difference_counts_as_changed(self):
+        a = self.write("a.txt", b"abc")
+        old = self.make_manifest("old.json", a)
+        new = self.make_manifest("new.json", a)
+        # Same digest, different recorded size (and total_size
+        # kept consistent so the manifest itself stays valid).
+        def grow(doc):
+            doc["files"][0]["size"] = 4
+            doc["total_size"] = 4
+        self.edit_manifest(new, grow)
+        res = run_cli(["--diff-manifest", old, new])
+        self.assertEqual(res.code, 1)
+        self.assertIn(f"changed: {a}", res.out)
+        self.assertIn("(3 bytes)", res.out)
+        self.assertIn("(4 bytes)", res.out)
+        # A size recorded on one side only is also a difference.
+        new = self.make_manifest("new.json", a)
+        def drop_size(doc):
+            del doc["files"][0]["size"]
+            del doc["total_size"]
+        self.edit_manifest(new, drop_size)
+        res = run_cli(["--diff-manifest", old, new])
+        self.assertEqual(res.code, 1)
+        self.assertIn("size not recorded", res.out)
+
+    def test_cannot_be_combined_with_other_modes(self):
+        a = self.write("a.txt", b"abc")
+        old = self.make_manifest("old.json", a)
+        new = self.make_manifest("new.json", a)
+        for argv in (
+            ["--diff-manifest", old, new, a],
+            ["--diff-manifest", old, new, "--algo", "sha256"],
+            ["--diff-manifest", old, new, "--digest-length", "32"],
+            ["--diff-manifest", old, new, "--progress"],
+            ["--diff-manifest", old, new, "--compare"],
+            ["--diff-manifest", old, new, "--check", "x.txt"],
+            ["--diff-manifest", old, new, "--verify-manifest", old],
+            ["--diff-manifest", old, new, "--manifest-json", "x.json"],
+            ["--diff-manifest", old, new, "--generate", "x.txt"],
+            ["--diff-manifest", old, new, "--exclude", "*.log"],
+            ["--diff-manifest", old, new, "--min-size", "1"],
+            ["--diff-manifest", old, new, "--follow-symlinks"],
+            ["--diff-manifest", old, new, "--key", "secret"],
+            ["--diff-manifest", old, new, "--hmac", "--key", "secret"],
+        ):
+            res = run_cli(argv)
+            self.assertEqual(res.code, 2, argv)
+            self.assertEqual(res.out, "", argv)
+            self.assertNotIn("secret", res.err, argv)
+
+
+class DuplicateManifestPathFixTest(unittest.TestCase):
+    """A manifest listing one path twice is malformed.
+
+    REGRESSION: load_manifest accepted duplicate "path" entries,
+    so a hand-written manifest listing a.txt twice with two
+    different digests made --verify-manifest print both
+    "a.txt: OK" and "a.txt: FAILED" for the same file (and an
+    identical duplicate verified twice, exit 0). --manifest-json
+    never writes duplicates (collect_files dedupes), so a
+    duplicate is malformed, rejected whole with exit 2 — which
+    also keeps --diff-manifest from having to guess which of two
+    entries for one path is the real one.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_duplicate_path_rejected(self):
+        path = os.path.join(self.dir, "a.txt")
+        Path(path).write_bytes(b"abc")
+        manifest = os.path.join(self.dir, "manifest.json")
+        res = run_cli(["--manifest-json", manifest, path])
+        self.assertEqual(res.code, 0, res.err)
+        with open(manifest, encoding="utf-8") as fh:
+            document = json.load(fh)
+        # Conflicting duplicate: same path, different digest.
+        conflicting = dict(document["files"][0], digest="0" * 64)
+        document["files"].append(conflicting)
+        document["count"] = 2
+        document["total_size"] *= 2
+        with open(manifest, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 2)
+        self.assertIn("duplicates the path", res.err)
+        self.assertEqual(res.out, "")
+        res = run_cli(["--diff-manifest", manifest, manifest])
+        self.assertEqual(res.code, 2)
+        self.assertIn("duplicates the path", res.err)
+        # An identical duplicate is malformed too, not verified
+        # twice with exit 0.
+        document["files"][1] = dict(document["files"][0])
+        with open(manifest, "w", encoding="utf-8") as fh:
+            json.dump(document, fh)
+        res = run_cli(["--verify-manifest", manifest])
+        self.assertEqual(res.code, 2)
+        self.assertIn("duplicates the path", res.err)
 
 
 if __name__ == "__main__":
